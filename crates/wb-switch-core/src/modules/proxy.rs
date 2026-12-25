@@ -744,6 +744,121 @@ fn parent_span_id(uid: &str, conv_req: &str) -> String {
     hex
 }
 
+// ---------------------------------------------------------------- 头顺序 / 头名大小写
+
+/// 官方 chat 链的头顺序表（2026-12-25 CN 5.13.2 / GL 5.13.4 真机抓包，47 个头）。
+///
+/// 为什么要管顺序：Go 的 net/http 按 map key 排序写头，官方客户端是 Node/undici
+/// 按**代码插入顺序**写出。头集合与取值都对上了，但逐字节看仍是两族包 ——
+/// 顺序是最后一项可识别差异。
+///
+/// 顺序表里没有的头保持原有相对顺序追加在末尾（上游新增头不丢）。
+const OFFICIAL_CHAT_HEAD_ORDER: [&str; 40] = [
+    "accept",
+    "content-type",
+    "x-stainless-arch",
+    "x-stainless-lang",
+    "x-stainless-os",
+    "x-stainless-package-version",
+    "x-stainless-retry-count",
+    "x-stainless-runtime",
+    "x-stainless-runtime-version",
+    "x-conversation-id",
+    "x-agent-intent",
+    "x-agent-runtime",
+    "x-client-version",
+    "x-client-platform",
+    "x-client-product",
+    "x-private-data",
+    "x-ide-name",
+    "x-ide-type",
+    "x-ide-version",
+    "x-domain",
+    "authorization",
+    "x-user-id",
+    "x-auth-method",
+    "x-userinfo",
+    "x-device-token",
+    "x-request-id",
+    "x-conversation-message-id",
+    "x-conversation-request-id",
+    "x-root-request-id",
+    "x-agent-type",
+    "x-agent-core",
+    "x-feature-module",
+    "baggage",
+    "x-agent-purpose",
+    "content-encoding",
+    "traceparent",
+    "b3",
+    "x-b3-traceid",
+    "x-b3-parentspanid",
+    "x-b3-spanid",
+];
+
+/// 官方头名大小写（参考项目 `headcase.go`：**大小写混用**，不是全大写也不是全小写）。
+///
+/// 小写：`x-stainless-*`（7 个）、`baggage`、`traceparent`、`b3`、`x-codebuddy-request`
+/// 大写驼峰：`X-Conversation-ID` / `X-Request-ID` / `X-IDE-*` / `X-Trace-ID` /
+/// `X-Root-Request-ID` / `X-B3-TraceId` / `X-B3-ParentSpanId` / `X-B3-SpanId`
+///
+/// 表里没有的头按原样（首字母大写的 canonical 形态）保留。
+fn official_header_spelling(name: &str) -> String {
+    let lower = name.to_ascii_lowercase();
+    match lower.as_str() {
+        // 官方全小写
+        "x-stainless-arch" => "x-stainless-arch".into(),
+        "x-stainless-lang" => "x-stainless-lang".into(),
+        "x-stainless-os" => "x-stainless-os".into(),
+        "x-stainless-package-version" => "x-stainless-package-version".into(),
+        "x-stainless-retry-count" => "x-stainless-retry-count".into(),
+        "x-stainless-runtime" => "x-stainless-runtime".into(),
+        "x-stainless-runtime-version" => "x-stainless-runtime-version".into(),
+        "x-codebuddy-request" => "x-codebuddy-request".into(),
+        "baggage" => "baggage".into(),
+        "traceparent" => "traceparent".into(),
+        "b3" => "b3".into(),
+        // 官方保留大写缩写（Go 会把这些拍成首字母大写，是最明显的 Go 痕迹）
+        "x-conversation-id" => "X-Conversation-ID".into(),
+        "x-request-id" => "X-Request-ID".into(),
+        "x-trace-id" => "X-Trace-ID".into(),
+        "x-root-request-id" => "X-Root-Request-ID".into(),
+        "x-b3-traceid" => "X-B3-TraceId".into(),
+        "x-b3-spanid" => "X-B3-SpanId".into(),
+        "x-b3-parentspanid" => "X-B3-ParentSpanId".into(),
+        "x-b3-sampled" => "X-B3-Sampled".into(),
+        "x-ide-name" => "X-IDE-Name".into(),
+        "x-ide-type" => "X-IDE-Type".into(),
+        "x-ide-version" => "X-IDE-Version".into(),
+        // 其余：按原样（调用方传的已经是对的）
+        _ => name.to_string(),
+    }
+}
+
+/// 把 header map 按官方顺序排成 `Vec<(name, value)>`（头名同时做官方大小写修正）。
+fn ordered_chat_headers(h: &HashMap<String, String>) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::with_capacity(h.len());
+    let mut used = vec![false; h.len()];
+    let entries: Vec<(&String, &String)> = h.iter().collect();
+    for want in OFFICIAL_CHAT_HEAD_ORDER {
+        for (i, (k, v)) in entries.iter().enumerate() {
+            if used[i] {
+                continue;
+            }
+            if k.to_ascii_lowercase() == want {
+                out.push((official_header_spelling(k), (*v).clone()));
+                used[i] = true;
+            }
+        }
+    }
+    for (i, (k, v)) in entries.iter().enumerate() {
+        if !used[i] {
+            out.push((official_header_spelling(k), (*v).clone()));
+        }
+    }
+    out
+}
+
 /// 组装 RPC/REST 出站头（模型列表等非 chat 请求）。
 ///
 /// 参考项目 RPC 链：国际版 UA 用 `workbuddy-ai` slug，国内版用 `WorkBuddy`；
@@ -1106,6 +1221,10 @@ fn build_upstream_body(incoming: &Value, edition: Edition, degraded: &mut Vec<St
         .to_string();
     let messages = incoming.get("messages").cloned().unwrap_or_else(|| json!([]));
     let mut sanitized = sanitize_messages(&messages, degraded);
+    // 空 text 段补位（上游 400 / code 11151）→ 再清孤儿 tool 配对（上游 400）。
+    // 顺序在 developer 改写 / 内容块降级之后：降级产出的 text 段也已补齐。
+    guard_empty_text_parts(&mut sanitized);
+    clean_tool_pairing(&mut sanitized);
     ensure_leading_system(edition, &mut sanitized, degraded);
     let mut body = json!({
         "model": model,
@@ -1140,6 +1259,363 @@ fn build_upstream_body(incoming: &Value, edition: Edition, degraded: &mut Vec<St
         }
     }
     body
+}
+
+// ---------------------------------------------------------------- prompt_cache_key
+
+/// 由 `(uid, conversation, purpose)` 稳定派生一个 **UUID v4 形态**的 36 字符值。
+///
+/// 用途：`prompt_cache_key`（费用优化核心）。语义：
+/// - uid 参与哈希 → 跨账号绝不碰撞（否则会命中别人账号的前缀缓存、泄露对方对话）
+/// - 同 (uid, conversation) 恒得同值 → 同一会话的连续请求复用上游前缀缓存
+/// - 形态按 RFC 4122 置位（第 7 字节 0x40、第 9 字节 0x80），与真 UUID v4 一致
+fn build_stable_uuid(uid: &str, conversation: &str, purpose: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut input = format!("{uid}|{conversation}");
+    if !purpose.is_empty() {
+        input.push('|');
+        input.push_str(purpose);
+    }
+    let sum = Sha256::digest(input.as_bytes());
+    let mut u = [0u8; 16];
+    u.copy_from_slice(&sum[..16]);
+    u[6] = (u[6] & 0x0f) | 0x40; // version 4
+    u[8] = (u[8] & 0x3f) | 0x80; // RFC 4122 variant
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        u[0], u[1], u[2], u[3], u[4], u[5], u[6], u[7], u[8], u[9], u[10], u[11], u[12], u[13], u[14], u[15]
+    )
+}
+
+/// 为出站 chat body 注入 `prompt_cache_key`（费用优化，P0）。
+///
+/// 上游服务端支持 `prompt_cache_key`：同一段 8k token 前缀——
+/// - 不带 → `prompt_cache_hit_tokens=0`, credit ≈ 0.34
+/// - 带   → `prompt_cache_hit_tokens=7808`, credit ≈ 0.02（费用降 ~17×）
+///
+/// 优先级（对齐参考项目 `promptCacheKeyFor`）：
+/// 1. body 已带非空 `prompt_cache_key` → **保留原值**（客户端自选键）
+/// 2. body 的 `conversation_id` / `conversationId` → 用它做会话哈希源
+/// 3. 网关解析出的 `conversation_id`（来自 X-Conversation-ID 头）
+/// 4. 都没有 → 空会话（仍按 uid 隔离，不会跨账号复用）
+///
+/// 返回 `true` 表示注入了（调用方可用于 debug 日志）。
+fn inject_prompt_cache_key(body: &mut Value, uid: &str, conv_id: &str) -> bool {
+    // 客户端已带 → 绝不覆盖
+    if body
+        .get("prompt_cache_key")
+        .and_then(Value::as_str)
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false)
+    {
+        return false;
+    }
+    let mut conv = conv_id.to_string();
+    for key in ["conversation_id", "conversationId"] {
+        if let Some(v) = body.get(key).and_then(Value::as_str) {
+            let v = v.trim();
+            if !v.is_empty() {
+                conv = v.to_string();
+                break;
+            }
+        }
+    }
+    let key = build_stable_uuid(uid, &conv, "");
+    body["prompt_cache_key"] = Value::String(key);
+    true
+}
+
+// ---------------------------------------------------------------- 空 text 段 / tool 配对 / 截断参数
+
+/// 空 text 段的占位值（单个空格）。
+///
+/// 上游对每个 text 段做长度校验：`text` 为空串 / null / 缺失 → 整条消息判
+/// `a message has empty content` → 400 / `code:11151`。**只判长度是否为零，不 trim**
+/// （`"   "` 实测放行）。
+const EMPTY_TEXT_FILL: &str = " ";
+
+/// 修掉「空 text 段」：数组 content 里 `type:"text"` 且 `text` 为空/null/缺失的段，
+/// 就地补一个空格（**只补值、不删段** —— 删段会改索引，客户端侧的多模态顺序、
+/// 工具结果的段序都可能被别处引用）。
+///
+/// 另有一条同口径的坑：**字符串 content 去空白后以 `[` 开头**时，上游会把它当
+/// parts 数组解析（工具结果里常见的「按钮抓取」恰好是这个形态
+/// `[{"type":"text","text":""},…]`）。此时若解析出来含空 text 段，同样补位。
+///
+/// 只有在**真的有改动**时才替换 content 字段；无改动时整条消息一字不动
+/// （「普通请求零影响」的判据）。
+fn guard_empty_text_parts(messages: &mut Value) {
+    let Some(arr) = messages.as_array_mut() else {
+        return;
+    };
+    for msg in arr.iter_mut() {
+        let Some(obj) = msg.as_object_mut() else {
+            continue;
+        };
+        let Some(content) = obj.get("content") else {
+            continue;
+        };
+        match content {
+            Value::Array(parts) => {
+                let mut changed = false;
+                let mut new_parts: Vec<Value> = Vec::with_capacity(parts.len());
+                for p in parts {
+                    if let Some(o) = p.as_object() {
+                        let is_text = o.get("type").and_then(Value::as_str) == Some("text");
+                        let text = o.get("text");
+                        let empty = match text {
+                            None => true,
+                            Some(Value::Null) => true,
+                            Some(Value::String(s)) => s.is_empty(),
+                            Some(_) => false,
+                        };
+                        if is_text && empty {
+                            let mut np = p.clone();
+                            np["text"] = Value::String(EMPTY_TEXT_FILL.to_string());
+                            new_parts.push(np);
+                            changed = true;
+                            continue;
+                        }
+                    }
+                    new_parts.push(p.clone());
+                }
+                if changed {
+                    obj.insert("content".to_string(), Value::Array(new_parts));
+                }
+            }
+            Value::String(s) => {
+                // 只有「去空白后以 [ 开头且能解析成数组」才 sniff（否则原样不动）。
+                let trimmed = s.trim();
+                if !trimmed.starts_with('[') {
+                    continue;
+                }
+                let Ok(mut parsed) = serde_json::from_str::<Value>(trimmed) else {
+                    continue;
+                };
+                if !parsed.is_array() {
+                    continue;
+                }
+                let before = parsed.clone();
+                guard_empty_text_parts(&mut parsed);
+                if parsed != before {
+                    // 只有在真有改动时才回写（把字符串替换为数组）。
+                    obj.insert("content".to_string(), parsed);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// 把首尾相接的多个 JSON 值切成独立字符串（`{a} {b}` / `{a}{b}` → 两个）。
+///
+/// 现象：上游粘帧时一条 `data:` 里塞了两个 JSON，按 SSE 规范一个事件只会被当成
+/// 一条 JSON 解析，客户端直接报 `Unexpected non-whitespace character after JSON`。
+///
+/// 切法：按字节扫描，跟踪字符串状态（含 `\` 转义）与 `{}`/`[]` 嵌套深度；
+/// 深度从 0 回到 0 且下一个非空白字节与当前值首尾相接，就切一刀。每个值单独再验
+/// 一次 JSON 合法性 —— 宁可少切（返回原样），也不产出半截对象把客户端带偏。
+///
+/// 返回 >1 表示真的拆开了；==1 表示本来就是单个值或切不动。
+fn split_concatenated_json(payload: &str) -> Vec<String> {
+    const MAX_SPLIT_PARTS: usize = 64;
+    let trimmed = payload.trim();
+    if trimmed.is_empty() {
+        return vec![payload.to_string()];
+    }
+    let b = trimmed.as_bytes();
+    let mut parts: Vec<String> = Vec::new();
+    let mut depth: i32 = 0;
+    let mut in_str = false;
+    let mut escaped = false;
+    let mut start: i32 = -1;
+    for i in 0..b.len() {
+        let c = b[i];
+        if start < 0 {
+            if c == b' ' || c == b'\t' || c == b'\r' || c == b'\n' {
+                continue;
+            }
+            if c != b'{' && c != b'[' && c != b'"' && c != b'-' && !(b'0'..=b'9').contains(&c)
+                && c != b't' && c != b'f' && c != b'n'
+            {
+                return vec![payload.to_string()];
+            }
+            start = i as i32;
+        }
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if c == b'\\' {
+                escaped = true;
+            } else if c == b'"' {
+                in_str = false;
+                if depth == 0 {
+                    let part = trimmed[start as usize..=i].trim();
+                    if serde_json::from_str::<Value>(part).is_err() {
+                        return vec![payload.to_string()];
+                    }
+                    parts.push(part.to_string());
+                    if parts.len() >= MAX_SPLIT_PARTS {
+                        return vec![payload.to_string()];
+                    }
+                    start = -1;
+                }
+            }
+            continue;
+        }
+        match c {
+            b'"' => in_str = true,
+            b'{' | b'[' => depth += 1,
+            b'}' | b']' => {
+                depth -= 1;
+                if depth < 0 {
+                    return vec![payload.to_string()];
+                }
+                if depth == 0 {
+                    let part = trimmed[start as usize..=i].trim();
+                    if serde_json::from_str::<Value>(part).is_err() {
+                        return vec![payload.to_string()];
+                    }
+                    parts.push(part.to_string());
+                    if parts.len() >= MAX_SPLIT_PARTS {
+                        return vec![payload.to_string()];
+                    }
+                    start = -1;
+                }
+            }
+            _ => {}
+        }
+    }
+    if start >= 0 || in_str || depth != 0 {
+        return vec![payload.to_string()];
+    }
+    if parts.is_empty() {
+        return vec![payload.to_string()];
+    }
+    parts
+}
+
+
+/// 工具调用的 `arguments` 是不是「因分片丢失而残缺」。
+///
+/// - 空串 / 纯空白 → `false`（合法的无参工具）
+/// - 非空但 JSON 解析失败 → `true`（截断）
+/// - 能解析（含 null / 标量 / 数组等任何合法 JSON）→ `false`
+fn is_truncated_arguments(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    serde_json::from_str::<Value>(trimmed).is_err()
+}
+
+/// tool_call ↔ tool 配对清理（孤儿清理）。
+///
+/// 上游要求 `assistant.tool_calls` 与紧随其后的 `role:"tool"` 消息严格配对：
+/// - `tool_call.id` 找不到对应的 `tool` 结果 → 该 tool_call 是孤儿 → 丢掉
+/// - `role:"tool"` 消息的 `tool_call_id` 找不到对应的 tool_call → 孤儿 → 丢掉
+///
+/// 只做**保守清理**（丢孤儿），不动正常配对的顺序与内容，也不补占位。
+/// 无孤儿时整条 messages 一字不动。
+fn clean_tool_pairing(messages: &mut Value) {
+    let Some(arr) = messages.as_array_mut() else {
+        return;
+    };
+
+    // 1) 收集所有 assistant.tool_calls 的 id（这些是「合法的 tool 结果目标」）
+    let mut declared: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for m in arr.iter() {
+        if m.get("role").and_then(Value::as_str) != Some("assistant") {
+            continue;
+        }
+        if let Some(calls) = m.get("tool_calls").and_then(Value::as_array) {
+            for c in calls {
+                if let Some(id) = c.get("id").and_then(Value::as_str) {
+                    if !id.is_empty() {
+                        declared.insert(id.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    // 2) 收集所有 tool 结果引用的 id（这些是「tool_call 的合法目标」）
+    let mut answered: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for m in arr.iter() {
+        if m.get("role").and_then(Value::as_str) != Some("tool") {
+            continue;
+        }
+        if let Some(id) = m.get("tool_call_id").and_then(Value::as_str) {
+            if !id.is_empty() {
+                answered.insert(id.to_string());
+            }
+        }
+    }
+
+    // 3) 逐条清：孤儿 tool 消息丢掉；assistant.tool_calls 里孤儿 tool_call 丢掉
+    let mut changed = false;
+    let mut out: Vec<Value> = Vec::with_capacity(arr.len());
+    for m in arr.iter() {
+        let role = m.get("role").and_then(Value::as_str).unwrap_or("");
+        if role == "tool" {
+            let id = m.get("tool_call_id").and_then(Value::as_str).unwrap_or("");
+            if !id.is_empty() && !declared.contains(id) {
+                changed = true;
+                continue; // 孤儿 tool 消息，丢弃
+            }
+            out.push(m.clone());
+            continue;
+        }
+        if role == "assistant" {
+            if let Some(calls) = m.get("tool_calls").and_then(Value::as_array) {
+                let mut kept: Vec<Value> = Vec::with_capacity(calls.len());
+                for c in calls {
+                    let id = c.get("id").and_then(Value::as_str).unwrap_or("");
+                    if !id.is_empty() && !answered.contains(id) {
+                        changed = true;
+                        continue; // 孤儿 tool_call，丢弃
+                    }
+                    kept.push(c.clone());
+                }
+                if kept.len() != calls.len() {
+                    let mut nm = m.clone();
+                    if kept.is_empty() {
+                        if let Some(o) = nm.as_object_mut() {
+                            o.remove("tool_calls");
+                        }
+                    } else {
+                        nm["tool_calls"] = Value::Array(kept);
+                    }
+                    out.push(nm);
+                    continue;
+                }
+            }
+        }
+        out.push(m.clone());
+    }
+    if changed {
+        *arr = out;
+    }
+}
+
+/// 过滤掉 `arguments` 残缺的 tool_call（返回保留后的 call 数组）。
+///
+/// 只在**流式聚合**路径用：SSE 流被截断（连接中断 / `finish_reason==length`）时，
+/// 工具调用的 `arguments` 会只剩半截 JSON —— 原样交给客户端会报「非法 JSON」并卡死。
+fn drop_truncated_tool_calls(calls: &[Value]) -> Vec<Value> {
+    let mut kept = Vec::with_capacity(calls.len());
+    for c in calls {
+        let args = c
+            .get("function")
+            .and_then(|f| f.get("arguments"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if is_truncated_arguments(args) {
+            continue;
+        }
+        kept.push(c.clone());
+    }
+    kept
 }
 
 /// 国际版上游要求**第一条消息必须是 `system`**，否则整条请求被拦。
@@ -1369,7 +1845,7 @@ async fn fetch_edition_models(
         .build()
         .map_err(|e| e.to_string())?;
     let mut req = client.get(&url);
-    for (k, v) in rpc_headers(&acc) {
+    for (k, v) in ordered_chat_headers(&rpc_headers(&acc)) {
         req = req.header(k, v);
     }
     let resp = req.send().await.map_err(|e| format!("请求上游失败：{e}"))?;
@@ -1947,7 +2423,26 @@ async fn sse_pump<S>(
     let mut field = String::new();
     let mut acc = String::new();
 
-    'outer: while let Some(item) = upstream.next().await {
+    // 首帧心跳：上游已 200、但首帧还没到的窗口里，每 15 秒给客户端补一条
+    // SSE 注释帧（`: keepalive`，SSE 规范的 no-op）。首帧一到就停。
+    let mut head_keepalive = tokio::time::interval(Duration::from_secs(15));
+    head_keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut first_frame_seen = false;
+    'outer: loop {
+        let item = tokio::select! {
+            biased;
+            next = upstream.next() => match next {
+                Some(it) => it,
+                None => break 'outer,
+            },
+            _ = head_keepalive.tick(), if !first_frame_seen => {
+                let _ = tx.send(Ok(bytes::Bytes::from_static(b": keepalive\n\n"))).await;
+                continue 'outer;
+            }
+        };
+        if !first_frame_seen {
+            first_frame_seen = true;
+        }
         match item {
             Ok(chunk) => {
                 let text = String::from_utf8_lossy(&chunk).to_string();
@@ -1981,7 +2476,13 @@ async fn sse_pump<S>(
             if data.is_empty() || data.trim() == "[DONE]" {
                 continue;
             }
-            let Ok(frame) = serde_json::from_str::<Value>(&data) else {
+            // 🔴 单条 data 里可能塞了多个首尾相接的 JSON 对象（zcode 等客户端会这样），
+            // 上游粘帧时同一事件里出现 `{"id":…} {"id":…}`。按 SSE 规范一个事件只会
+            // 被当成一条 JSON 解析 → 客户端报 `Unexpected non-whitespace character`。
+            // 这里先切分，逐个当普通帧处理（切不动就返回原样，走原路径）。
+            let frames = split_concatenated_json(&data);
+            for frame in frames {
+            let Ok(frame) = serde_json::from_str::<Value>(&frame) else {
                 continue;
             };
             if template.is_none() {
@@ -2043,8 +2544,9 @@ async fn sse_pump<S>(
 
             // 末帧要留着最后发：先把它手里的 delta 并入累积，避免丢结尾
             if !finish_str(&frame).is_empty() {
-                last_frame = Some(frame);
+                last_frame = Some(frame.clone());
             }
+            } // for frame in frames
         }
     }
 
@@ -2166,7 +2668,15 @@ async fn chat_completions(
     // 上游不认识的内容块（zcode 等客户端发的 file / document）在这里降级成文本，
     // 否则整条请求会被上游 400：`unsupported content type at index 0: file`。
     let mut degraded: Vec<String> = Vec::new();
-    let upstream_body = build_upstream_body(&incoming, st.edition, &mut degraded);
+    let mut upstream_body = build_upstream_body(&incoming, st.edition, &mut degraded);
+    // prompt_cache_key（费用优化 P0）：同一会话的连续请求复用上游前缀缓存。
+    // 会话源优先级：body.conversation_id/conversationId → 入站 X-Conversation-ID 头。
+    let conv_id_hint = incoming
+        .get("conversation_id")
+        .and_then(Value::as_str)
+        .or_else(|| incoming.get("conversationId").and_then(Value::as_str))
+        .unwrap_or("");
+    inject_prompt_cache_key(&mut upstream_body, &uid, conv_id_hint);
     if !degraded.is_empty() {
         eprintln!(
             "[反代] 内容块降级 {} (model={model})",
@@ -2194,7 +2704,7 @@ async fn chat_completions(
     let mut transport_retry = 0usize;
     let resp = loop {
         let mut req = client.post(chat_url(&acc));
-        for (k, v) in chat_headers(&acc, Some(&upstream_body)) {
+        for (k, v) in ordered_chat_headers(&chat_headers(&acc, Some(&upstream_body))) {
             req = req.header(k, v);
         }
         let r = match req.json(&upstream_body).send().await {
@@ -2318,6 +2828,9 @@ where
     let mut reasoning = String::new();
     let mut id = String::new();
     let mut usage: Option<Value> = None;
+    // 工具调用聚合（OpenAI 流式 delta 的 tool_calls 是按 index 分片到达的，
+    // 非流式聚合必须把它们按 index 拼回完整 tool_call，否则非流式下 agent 全废）。
+    let mut tool_calls: Vec<Value> = Vec::new();
 
     let mut buf = String::new();
     while let Some(chunk) = stream.next().await {
@@ -2352,6 +2865,44 @@ where
                     if let Some(s) = delta.get("reasoning_content").and_then(Value::as_str) {
                         reasoning.push_str(s);
                     }
+                    // 工具调用分片聚合：按 index 累加 arguments 字符串。
+                    if let Some(tcs) = delta.get("tool_calls").and_then(Value::as_array) {
+                        for tc in tcs {
+                            let idx = tc
+                                .get("index")
+                                .and_then(|v| v.as_u64())
+                                .unwrap_or(0) as usize;
+                            while tool_calls.len() <= idx {
+                                tool_calls.push(json!({}));
+                            }
+                            let slot = &mut tool_calls[idx];
+                            if let Some(idv) = tc.get("id").and_then(Value::as_str) {
+                                if !idv.is_empty() {
+                                    slot["id"] = json!(idv);
+                                }
+                            }
+                            if let Some(ty) = tc.get("type").and_then(Value::as_str) {
+                                slot["type"] = json!(ty);
+                            }
+                            if let Some(f) = tc.get("function") {
+                                if let Some(name) = f.get("name").and_then(Value::as_str) {
+                                    if !name.is_empty() {
+                                        slot["function"]["name"] = json!(name);
+                                    }
+                                }
+                                if let Some(args) = f.get("arguments").and_then(Value::as_str) {
+                                    let cur = slot
+                                        .get("function")
+                                        .and_then(|x| x.get("arguments"))
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("")
+                                        .to_string();
+                                    slot["function"]["arguments"] =
+                                        json!(format!("{cur}{args}"));
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -2359,6 +2910,19 @@ where
 
     let created = now_ms() / 1000;
     let id = if id.is_empty() { hex_id() } else { id };
+    // 过滤掉 arguments 残缺的 tool_call（SSE 流截断时的半截 JSON）。
+    let tool_calls = drop_truncated_tool_calls(&tool_calls);
+    let mut message = json!({
+        "role": "assistant",
+        "content": content,
+        "reasoning_content": reasoning
+    });
+    let finish_reason = if tool_calls.is_empty() {
+        "stop"
+    } else {
+        message["tool_calls"] = Value::Array(tool_calls);
+        "tool_calls"
+    };
     Ok(json!({
         "id": id,
         "object": "chat.completion",
@@ -2366,12 +2930,8 @@ where
         "model": model,
         "choices": [{
             "index": 0,
-            "message": {
-                "role": "assistant",
-                "content": content,
-                "reasoning_content": reasoning
-            },
-            "finish_reason": "stop"
+            "message": message,
+            "finish_reason": finish_reason
         }],
         "usage": usage.unwrap_or_else(|| json!(null))
     }))
