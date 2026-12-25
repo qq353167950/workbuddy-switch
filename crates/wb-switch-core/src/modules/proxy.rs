@@ -624,12 +624,12 @@ fn chat_headers(acc: &Value, body: Option<&Value>) -> HashMap<String, String> {
     } else {
         h.insert("X-No-User-Id".into(), "true".into());
     }
-    // X-Domain：国内版 = chat host，国际版 = www.workbuddy.ai。
-    if is_intl {
-        h.insert("X-Domain".into(), "www.workbuddy.ai".into());
-    } else {
-        h.insert("X-Domain".into(), upstream_endpoint(acc).into());
-    }
+    // X-Domain：**裸主机名**（参考项目实测 CN 侧 `www.workbuddy.cn`，国际版 `www.workbuddy.ai`）。
+    // 不能带 scheme —— 客户端 X-Domain 恒为主机名；带 `https://` 的值会被网关判非法。
+    h.insert(
+        "X-Domain".into(),
+        if is_intl { "www.workbuddy.ai" } else { "www.workbuddy.cn" }.into(),
+    );
     if let Some(v) = acc.get("enterpriseId").and_then(Value::as_str) {
         if !v.is_empty() {
             h.insert("X-Enterprise-Id".into(), v.into());
@@ -886,7 +886,7 @@ fn rpc_headers(acc: &Value) -> HashMap<String, String> {
     if is_intl {
         h.insert("X-Domain".into(), "www.workbuddy.ai".into());
     } else {
-        h.insert("X-Domain".into(), upstream_endpoint(acc).into());
+        h.insert("X-Domain".into(), "www.workbuddy.cn".into());
     }
     h.insert("X-Product".into(), "SaaS".into());
     h.insert("X-IDE-Name".into(), "WorkBuddy".into());
@@ -1063,6 +1063,47 @@ fn strip_env_injection(text: &str) -> Option<String> {
 /// 判定成它之后**不要立刻冷却账号** —— 号是好的，冻它只会把整个账号池拖空。
 fn is_channel_block(text: &str) -> bool {
     text.contains("11128") || text.contains("unapproved channel")
+}
+
+/// 401 响应是不是**网关层授权拒绝页**（无业务信封）。
+///
+/// 形态（实测 CN 侧 APISIX 网关，token 被判无效时）：
+/// ```text
+/// HTTP/1.1 401
+/// WWW-Authenticate: Bearer realm="copilot", error="invalid_token"
+/// Server: APISIX/3.9.1
+/// <body><html><head><title>401 Authorization Required</title>…openresty…</body>
+/// ```
+/// 业务层 401 一定带信封（如 `{"code":12153,...}`）。
+///
+/// 判为网关 401 的含义：**token 被上游判无效** → 该先 refresh 一次再重试；
+/// refresh 也回 `invalid_grant` 时说明 session 已被作废，只能重新登录。
+/// 账号 uid 的短显示（错误文案里用，避免整串 uid 刷屏）。
+fn short_uid(uid: &str) -> String {
+    let t = uid.trim();
+    if t.len() <= 8 {
+        t.to_string()
+    } else {
+        format!("{}…", &t[..8])
+    }
+}
+
+/// 这不是请求头/UA/请求格式问题（同批健康的号用完全相同的一套头就 200）。
+fn is_gateway_unauthorized(status: u16, text: &str) -> bool {
+    if status != 401 {
+        return false;
+    }
+    // 有业务信封（能解析出 code 字段）→ 业务 401，不走网关判定。
+    if let Ok(v) = serde_json::from_str::<Value>(text) {
+        if v.get("code").is_some() || v.get("data").and_then(|d| d.get("code")).is_some() {
+            return false;
+        }
+    }
+    // 网关页：HTML / openresty / APISIX 字样。
+    text.contains("401 Authorization Required")
+        || text.contains("openresty")
+        || text.contains("APISIX")
+        || text.contains("<html")
 }
 
 /// 调试落盘开关：`~/.wb-switch/DEBUG_DUMP` **存在**时，把发往上游的真实请求体
@@ -2665,7 +2706,7 @@ async fn chat_completions(
         }
     }
 
-    let Some(acc) = take_account(&st.pool, &st.cfg, Some(st.edition)).await else {
+    let Some(mut acc) = take_account(&st.pool, &st.cfg, Some(st.edition)).await else {
         let message = if st.pool.has_edition(st.edition) {
             format!(
                 "{}的账号当前都不可用（冷却中，或需要重新登录）",
@@ -2739,6 +2780,8 @@ async fn chat_completions(
     // 「一次对话的一次重试」，而 X-Request-ID 等消息级 id 也不会被当成重复包。
     let mut channel_retry = 0usize;
     let mut transport_retry = 0usize;
+    // 网关 401 → refresh 重试只做一次（避免死循环）。
+    let mut auth_refresh_retry = 0usize;
     let resp = loop {
         let mut req = client.post(chat_url(&acc));
         for (k, v) in ordered_chat_headers(&chat_headers(&acc, Some(&upstream_body))) {
@@ -2794,6 +2837,60 @@ async fn chat_completions(
                 st.edition.label(),
             ),
         );
+        // 🔴 网关层 401（APISIX 的 HTML 页，无业务信封）= token 被上游判无效。
+        // 参考项目实测结论：同一个 token 在 /v3/config 200、/v2/* 全 401，
+        // refresh 端点回 invalid_grant → session 已被作废，只能重登。
+        // 这里先 refresh 一次再重试；refresh 成功就用新 token 重发，
+        // refresh 回 needs_relogin 就直接把「需要重新登录」回给客户端。
+        if is_gateway_unauthorized(raw_status.as_u16(), &text) && auth_refresh_retry < 1 {
+            auth_refresh_retry += 1;
+            eprintln!(
+                "[反代] 网关 401（token 被判无效），尝试 refresh 后重试 \
+                 (model={model}, uid={uid})"
+            );
+            match tokio::time::timeout(
+                Duration::from_secs(30),
+                refresh_account_token(acc.clone()),
+            )
+            .await
+            {
+                Ok(refreshed) => {
+                    let need_relogin = refreshed
+                        .get("needs_relogin")
+                        .and_then(Value::as_bool)
+                        == Some(true);
+                    if need_relogin {
+                        let why = refreshed
+                            .get("needs_relogin_reason")
+                            .and_then(Value::as_str)
+                            .unwrap_or("refresh 失败");
+                        eprintln!("[反代] refresh 失败，账号需要重登 (uid={uid}): {why}");
+                        record_usage(&meta, None, false);
+                        return (
+                            StatusCode::UNAUTHORIZED,
+                            Json(json!({
+                                "error": {
+                                    "message": format!(
+                                        "账号 {} 的登录已失效，需要重新登录：{why}",
+                                        short_uid(&uid)
+                                    ),
+                                    "type": "session_dead"
+                                }
+                            })),
+                        )
+                            .into_response();
+                    }
+                    // refresh 成功 → 换新 token 重发一次。
+                    acc = refreshed;
+                    eprintln!("[反代] refresh 成功，用新 token 重试 (uid={uid})");
+                    continue;
+                }
+                Err(_) => {
+                    eprintln!("[反代] refresh 超时 (uid={uid})");
+                    // 超时不算 refresh 成功，走下面的原有失败处理。
+                }
+            }
+        }
         // 🔴 只对**账号级**失败冷却号（4xx：鉴权 / 额度 / 渠道校验）。
         // 5xx 是上游自己的问题（502 / 503 / 504 …），拿它去冻号只会把好号冻光 ——
         // 与连接层失败是同一类误判，会让整池无谓地空掉。
