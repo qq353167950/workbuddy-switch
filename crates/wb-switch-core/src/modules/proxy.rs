@@ -2422,6 +2422,8 @@ async fn sse_pump<S>(
     let mut role_done = false;
     let mut field = String::new();
     let mut acc = String::new();
+    // 内联 CoT 剥离（`<think:SUF>…</think:SUF>` 当 content 下发时拆到 reasoning）。
+    let mut think_tag = ThinkTag::new();
 
     // 首帧心跳：上游已 200、但首帧还没到的窗口里，每 15 秒给客户端补一条
     // SSE 注释帧（`: keepalive`，SSE 规范的 no-op）。首帧一到就停。
@@ -2510,9 +2512,22 @@ async fn sse_pump<S>(
                 // （那里会把 delta 清空，工具调用就没了）。
                 continue;
             }
-
             let reasoning = delta_str(&frame, "reasoning_content");
             let content = delta_str(&frame, "content");
+            // 内联 CoT：content 里带 `<think:SUF>` 时拆成 (think, body) 两段，
+            // think 并入 reasoning_content 通道，body 走 content 通道。
+            let (think_piece, content_piece) = if content.is_empty() {
+                (String::new(), String::new())
+            } else {
+                let (t, b) = think_tag.feed(&content);
+                (t, b)
+            };
+            let reasoning = if think_piece.is_empty() {
+                reasoning
+            } else {
+                format!("{reasoning}{think_piece}")
+            };
+            let content = content_piece;
             if !reasoning.is_empty() || !content.is_empty() {
                 let (next_field, piece) = if !reasoning.is_empty() {
                     ("reasoning_content", reasoning)
@@ -2550,6 +2565,28 @@ async fn sse_pump<S>(
         }
     }
 
+    // ThinkTag 残留（流结束时把 pend 里的尾巴吐出来，否则最后几个字符会丢）。
+    let (t_tail, b_tail) = think_tag.flush();
+    if !t_tail.is_empty() || !b_tail.is_empty() {
+        if !t_tail.is_empty() {
+            if field != "reasoning_content" {
+                if let Some(b) = take_flush(template.as_ref(), &field, &mut acc, &mut role_done) {
+                    let _ = tx.send(Ok(b)).await;
+                }
+                field = "reasoning_content".to_string();
+            }
+            acc.push_str(&t_tail);
+        }
+        if !b_tail.is_empty() {
+            if field != "content" {
+                if let Some(b) = take_flush(template.as_ref(), &field, &mut acc, &mut role_done) {
+                    let _ = tx.send(Ok(b)).await;
+                }
+                field = "content".to_string();
+            }
+            acc.push_str(&b_tail);
+        }
+    }
     if let Some(b) = take_flush(template.as_ref(), &field, &mut acc, &mut role_done) {
         let _ = tx.send(Ok(b)).await;
     }
@@ -2923,6 +2960,10 @@ where
         message["tool_calls"] = Value::Array(tool_calls);
         "tool_calls"
     };
+    let usage_out = usage
+        .as_ref()
+        .map(normalize_usage_cache_aliases)
+        .unwrap_or_else(|| json!(null));
     Ok(json!({
         "id": id,
         "object": "chat.completion",
@@ -2933,8 +2974,209 @@ where
             "message": message,
             "finish_reason": finish_reason
         }],
-        "usage": usage.unwrap_or_else(|| json!(null))
+        "usage": usage_out
     }))
+}
+
+/// 把 `<think:SUF>…</think:SUF>` 这段内联 CoT 从 content 里摘出来。
+///
+/// 上游偶发把整段 CoT 当 content 下发（usage 的 reasoning_tokens 却是 0），
+/// 正文首尾带 `<think:6124c78e>` / `</think:6124c78e>`。chat 协议客户端看到的就是
+/// 正文里混着 CoT。只在 content 以 `<think:` 开头时启用；正文中间碰到这几个字不重写。
+///
+/// 只认带后缀的 `<think:SUF>` 形态，不带冒号的裸 `<think>` 不处理。
+struct ThinkTag {
+    decided: bool,
+    on: bool,
+    in_tag: bool,
+    pend: String,
+}
+
+impl ThinkTag {
+    fn new() -> Self {
+        Self {
+            decided: false,
+            on: false,
+            in_tag: false,
+            pend: String::new(),
+        }
+    }
+
+    fn feed(&mut self, s: &str) -> (String, String) {
+        if s.is_empty() {
+            return (String::new(), String::new());
+        }
+        self.pend.push_str(s);
+        if !self.decided {
+            if self.pend.len() < THINK_OPEN.len() && THINK_OPEN.starts_with(&self.pend) {
+                return (String::new(), String::new());
+            }
+            self.decided = true;
+            self.on = self.pend.starts_with(THINK_OPEN);
+            if !self.on {
+                let out = std::mem::take(&mut self.pend);
+                return (String::new(), out);
+            }
+        }
+        if !self.on {
+            let out = std::mem::take(&mut self.pend);
+            return (String::new(), out);
+        }
+        self.scan(false)
+    }
+
+    fn flush(&mut self) -> (String, String) {
+        if self.pend.is_empty() {
+            return (String::new(), String::new());
+        }
+        if !self.decided {
+            self.decided = true;
+            self.on = self.pend.starts_with(THINK_OPEN);
+            if !self.on {
+                let out = std::mem::take(&mut self.pend);
+                return (String::new(), out);
+            }
+        }
+        if !self.on {
+            let out = std::mem::take(&mut self.pend);
+            return (String::new(), out);
+        }
+        self.scan(true)
+    }
+
+    fn scan(&mut self, flush: bool) -> (String, String) {
+        let mut tb = String::new();
+        let mut bb = String::new();
+        loop {
+            let p = std::mem::take(&mut self.pend);
+            if p.is_empty() {
+                return (tb, bb);
+            }
+            let mut idx: Option<usize> = None;
+            let mut closing = false;
+            for (tag, cl) in [(THINK_OPEN, false), (THINK_CLOSE, true)] {
+                if let Some(k) = p.find(tag) {
+                    if idx.map_or(true, |i| k < i) {
+                        idx = Some(k);
+                        closing = cl;
+                    }
+                }
+            }
+            match idx {
+                None => {
+                    let mut keep = 0usize;
+                    if !flush {
+                        let max = p.len().min(THINK_CLOSE.len() - 1);
+                        for n in (1..=max).rev() {
+                            if p.is_char_boundary(p.len() - n) {
+                                let tail = &p[p.len() - n..];
+                                if THINK_CLOSE.starts_with(tail) || THINK_OPEN.starts_with(tail) {
+                                    keep = n;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    let emit_part = p[..p.len() - keep].to_string();
+                    self.pend = p[p.len() - keep..].to_string();
+                    if self.in_tag {
+                        tb.push_str(&emit_part);
+                    } else {
+                        bb.push_str(&emit_part);
+                    }
+                    return (tb, bb);
+                }
+                Some(i) => {
+                    if self.in_tag {
+                        tb.push_str(&p[..i]);
+                    } else {
+                        bb.push_str(&p[..i]);
+                    }
+                    let rest = &p[i..];
+                    match rest.find('>') {
+                        None => {
+                            if flush {
+                                if self.in_tag {
+                                    tb.push_str(rest);
+                                } else {
+                                    bb.push_str(rest);
+                                }
+                                self.pend.clear();
+                            } else {
+                                self.pend = rest.to_string();
+                            }
+                            return (tb, bb);
+                        }
+                        Some(gt) => {
+                            self.pend = rest[gt + 1..].to_string();
+                            self.in_tag = !closing;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+const THINK_OPEN: &str = "<think:";
+const THINK_CLOSE: &str = "</think:";
+
+/// 归一化 usage 里的缓存命中别名（对齐参考项目 `normalizeUsageCacheAliases`）。
+///
+/// 上游有的响应把真实命中数放在 `prompt_tokens_details.cached_tokens`，同时又发
+/// `cache_read_input_tokens: 0` / `cached_tokens: 0` 这种兼容别名。严格的客户端
+/// 会优先读那些 0 别名而丢掉命中数。这里把「最大的那个正数」回填到所有别名。
+fn normalize_usage_cache_aliases(usage: &Value) -> Value {
+    let Some(u) = usage.as_object() else {
+        return usage.clone();
+    };
+    let mut best: Option<i64> = None;
+    let paths: [(&str, &str); 5] = [
+        ("prompt_tokens_details", "cached_tokens"),
+        ("", "prompt_cache_hit_tokens"),
+        ("", "cache_read_input_tokens"),
+        ("", "cached_tokens"),
+        ("input_tokens_details", "cached_tokens"),
+    ];
+    for (section, key) in paths {
+        let v = if section.is_empty() {
+            u.get(key).and_then(Value::as_i64)
+        } else {
+            u.get(section)
+                .and_then(|d| d.get(key))
+                .and_then(Value::as_i64)
+        };
+        if let Some(n) = v {
+            if n > 0 {
+                best = Some(best.map_or(n, |b| b.max(n)));
+            }
+        }
+    }
+    let Some(best) = best else {
+        return usage.clone();
+    };
+    let mut out = u.clone();
+    out.insert("cache_read_input_tokens".into(), json!(best));
+    out.insert("cached_tokens".into(), json!(best));
+    out.insert("prompt_cache_hit_tokens".into(), json!(best));
+    let mut details = out
+        .get("prompt_tokens_details")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    details.insert("cached_tokens".into(), json!(best));
+    out.insert("prompt_tokens_details".into(), Value::Object(details));
+    // 只有上游本来就有 input_tokens_details 才补（Chat-only 客户端不臆造）
+    if out.contains_key("input_tokens_details") {
+        let mut details = out
+            .get("input_tokens_details")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        details.insert("cached_tokens".into(), json!(best));
+        out.insert("input_tokens_details".into(), Value::Object(details));
+    }
+    Value::Object(out)
 }
 
 /// `/status` —— 报告**本入口**的情况：它是哪一版、监听在哪、这一版有哪些号。
