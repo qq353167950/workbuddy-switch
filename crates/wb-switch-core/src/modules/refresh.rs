@@ -7,10 +7,33 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::atomic::AtomicBool;
 
-use crate::modules::account::{build_auth_headers, upsert_account};
+use crate::modules::account::{build_auth_headers, load_accounts, upsert_account};
 use crate::modules::config::{http_request, load_checkin_config, norm_ts, now_ms, RunFlagGuard};
 
 static KEEPALIVE_RUNNING: AtomicBool = AtomicBool::new(false);
+
+// ---------------------------------------------------------------- 刷新串行化（single-flight）
+
+/// 每个 uid 一把异步互斥锁：**同一账号同一时刻只允许一次 refresh**。
+///
+/// 背景（实测）：refresh token 是**一次性**的 —— 第一次用它会换新 RT，旧的立即作废。
+/// 若两个模块（自动签到 / 积分查询 / 旅行 / 反代请求 / 自动轮换）同时触发 refresh，
+/// 都会拿同一个旧 RT 去打；第一个成功、第二个用已作废的旧 RT 去 → 上游回
+/// `invalid_grant: refresh token revoked`，把整个 session 吊销 → 账号只能重登。
+///
+/// 加锁后：抢到锁的先「复查是否已被刷新」，若 access_token 已变则直接用新值返回，
+/// 不再重复打上游。
+fn refresh_lock_for(uid: &str) -> std::sync::Arc<tokio::sync::Mutex<()>> {
+    use std::sync::{Arc, OnceLock};
+    static LOCKS: OnceLock<
+        std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    > = OnceLock::new();
+    let map = LOCKS.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    let mut g = map.lock().unwrap_or_else(|e| e.into_inner());
+    g.entry(uid.to_string())
+        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+        .clone()
+}
 
 /// 刷新接口 URL：域名与路径前缀都按账号自身档位选（缺档位字段 → 国内版，零回归）。
 fn refresh_url(account: &Value) -> String {
@@ -53,6 +76,29 @@ pub async fn refresh_account_token(mut account: Value) -> Value {
         account["needs_relogin_reason"] = json!("缺少 refresh token，无法刷新，需重新登录");
         let _ = upsert_account(&account);
         return account;
+    }
+
+    // 🔴 single-flight：按 uid 串行化。refresh token 是一次性的 —— 并发两次刷新
+    // 会让第二次用已作废的旧 RT 打上游 → `invalid_grant: refresh token revoked`
+    // → 整个 session 被吊销（实测踩过）。抢到锁后先复查「是否已被别人刷新过」。
+    let lock = refresh_lock_for(
+        account
+            .get("uid")
+            .and_then(|v| v.as_str())
+            .unwrap_or(""),
+    );
+    let _guard = lock.lock().await;
+    // 复查：如果落盘里的 access_token 已经不是我快照的这个（别人刷新过了），
+    // 直接返回落盘的新值，不再打一次上游。
+    if let Some(snap) = previous_access_token.as_deref() {
+        if let Some(fresh) = load_accounts()
+            .into_iter()
+            .find(|a| a.get("uid") == account.get("uid"))
+        {
+            if fresh.get("access_token").and_then(|v| v.as_str()) != Some(snap) {
+                return fresh;
+            }
+        }
     }
 
     let headers = refresh_headers(&account, &rt);
