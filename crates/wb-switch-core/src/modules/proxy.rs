@@ -33,8 +33,10 @@ use super::edition::{edition_of, Edition};
 use super::refresh::refresh_account_token;
 
 const CONFIG_FILE: &str = "proxy.json";
-const DEFAULT_CLIENT_VERSION: &str = "5.8.4";
-const DEFAULT_CLI_VERSION: &str = "2.137.1";
+const DEFAULT_CLIENT_VERSION: &str = "5.13.2";
+/// 国际版客户端版本（参考项目实测 CN 5.13.2 / GL 5.13.4 分档）。
+const DEFAULT_CLIENT_VERSION_INTL: &str = "5.13.4";
+const DEFAULT_CLI_VERSION: &str = "2.185.0";
 /// token 剩余有效期小于该值时先刷新再出站。
 const REFRESH_MARGIN_MS: i64 = 2 * 60 * 60 * 1000;
 /// 单账号失败后的冷却时间。
@@ -572,101 +574,215 @@ fn hex_id() -> String {
 pub fn hex_id_public() -> String {
     hex_id()
 }
-/// 组装出站头族（对齐官方桌面端，缺字段用 X-No-* 约定）。
+
+/// 客户端版本：国际版 5.13.4，国内版 5.13.2。
+fn client_version_for(is_intl: bool) -> &'static str {
+    if is_intl {
+        DEFAULT_CLIENT_VERSION_INTL
+    } else {
+        DEFAULT_CLIENT_VERSION
+    }
+}
+
+/// 组装 chat 出站头族（`/v2/chat/completions`）。
 ///
 /// `body` 用于派生「对话轮级」稳定会话键（见 `turn_stable_key`）：
-/// 同一轮内的重试 / 换号复用同一份会话 ID。非对话请求（如拉模型列表）传 `None`。
+/// 同一轮内的重试 / 换号复用同一份会话 ID。
+///
+/// 对齐 `workbuddy2api-panel` 的 `ChatHeaders`（CN 5.13.2 / GL 5.13.4 真机抓包）：
+/// - chat 链不发 `Origin` / `Referer` / `Accept-Language` / `X-Requested-With` /
+///   `X-CodeBuddy-Request`（5.13.x 起官方 chat 链已全部不发）；
+/// - 不发 `X-No-Enterprise-Id` / `X-No-Department-Info`（桌面端从不用 X-No-* 声明）；
+/// - 补 `X-Agent-Core` / `X-Feature-Module` / `X-Agent-Runtime` / `X-Stainless-*`
+///   七个 SDK 指纹头 / `baggage` / `X-Auth-Method` / `X-Userinfo` / `X-Client-*`。
 fn chat_headers(acc: &Value, body: Option<&Value>) -> HashMap<String, String> {
     let mut h = HashMap::new();
     let uid = acc.get("uid").and_then(Value::as_str).unwrap_or("");
     let at = acc.get("access_token").and_then(Value::as_str).unwrap_or("");
-    let domain = acc.get("domain").and_then(Value::as_str).unwrap_or("");
+    let is_intl = edition_of(acc) == Edition::International;
+    let ver = client_version_for(is_intl);
 
     h.insert("Content-Type".into(), "application/json".into());
-    h.insert(
-        "Accept".into(),
-        "application/json, text/event-stream".into(),
-    );
-    h.insert("X-Requested-With".into(), "XMLHttpRequest".into());
-    let endpoint = upstream_endpoint(acc);
-    let is_intl = edition_of(acc) == Edition::International;
-    h.insert("Origin".into(), endpoint.into());
-    h.insert("Referer".into(), format!("{endpoint}/"));
-    // UA 平台段对齐官方客户端实测：国际版为 workbuddy-ai。
-    let product_segment = if is_intl {
-        "workbuddy-ai"
-    } else {
-        "WorkBuddy"
-    };
+    // chat 链官方只发 application/json（SSE 流照收）。
+    h.insert("Accept".into(), "application/json".into());
+    // chat 链 UA：两段都是巅峰 WorkBuddy（5.13.x 起国际版 chat 也回到巅峰，
+    // 只有 RPC 链国际版才用 workbuddy-ai slug）。
     h.insert(
         "User-Agent".into(),
         format!(
-            "{product_segment}/{DEFAULT_CLIENT_VERSION} {product_segment}/{DEFAULT_CLIENT_VERSION} CLI/{DEFAULT_CLI_VERSION}"
+            "WorkBuddy/{ver} WorkBuddy/{ver} CLI/{DEFAULT_CLI_VERSION}"
         ),
     );
-    h.insert("X-CodeBuddy-Request".into(), "1".into());
-    h.insert("Accept-Language".into(), "zh-CN".into());
 
     if !at.is_empty() {
         h.insert("Authorization".into(), format!("Bearer {at}"));
     } else {
-        h.insert("X-No-Authorization".into(), "1".into());
+        h.insert("X-No-Authorization".into(), "true".into());
     }
     if !uid.is_empty() {
         h.insert("X-User-Id".into(), uid.into());
     } else {
-        h.insert("X-No-User-Id".into(), "1".into());
+        h.insert("X-No-User-Id".into(), "true".into());
     }
-    if !domain.is_empty() {
-        h.insert("X-Domain".into(), domain.into());
+    // X-Domain：国内版 = chat host，国际版 = www.workbuddy.ai。
+    if is_intl {
+        h.insert("X-Domain".into(), "www.workbuddy.ai".into());
     } else {
-        h.insert("X-No-Department-Info".into(), "1".into());
+        h.insert("X-Domain".into(), upstream_endpoint(acc).into());
     }
-    match acc.get("enterpriseId").and_then(Value::as_str) {
-        Some(v) if !v.is_empty() => {
+    if let Some(v) = acc.get("enterpriseId").and_then(Value::as_str) {
+        if !v.is_empty() {
             h.insert("X-Enterprise-Id".into(), v.into());
         }
-        _ => {
-            h.insert("X-No-Enterprise-Id".into(), "1".into());
-        }
     }
-    // 用量归属：伪装成桌面端会话，避免上游统计里 client 为空。
+
+    // 用量归属头（对齐官方桌面端）。
     h.insert("X-Agent-Purpose".into(), "conversation".into());
     h.insert("X-Agent-Intent".into(), "craft".into());
     h.insert("X-Agent-Type".into(), "main".into());
     h.insert("X-IDE-Name".into(), "WorkBuddy".into());
-    h.insert("X-IDE-Type".into(), "desktop".into());
-    h.insert("X-IDE-Version".into(), DEFAULT_CLIENT_VERSION.into());
+    h.insert("X-IDE-Type".into(), "WorkBuddy".into());
+    h.insert("X-IDE-Version".into(), ver.into());
     h.insert("X-Product".into(), "SaaS".into());
-    h.insert("X-Private-Data".into(), "true".into());
+    // X-Private-Data：企业号/国际版个人号 → true；国内版个人号 → false。
+    let is_enterprise = acc
+        .get("enterpriseId")
+        .and_then(Value::as_str)
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+    h.insert(
+        "X-Private-Data".into(),
+        if is_enterprise || is_intl { "true" } else { "false" }.into(),
+    );
 
-    // 会话头族（一次对话轮复用同一个聚合主键）。
-    // 稳定性对齐官方：同一对话轮（最后一条 user 消息相同）内的重试/换号
-    // 复用同一份 ID，上游看到的是「一次对话的一次重试」而非 N 个并发会话。
+    // 官方 chat 链专属头（5.13.x 真机）。
+    h.insert("X-Agent-Core".into(), "agent-cli".into());
+    h.insert("X-Feature-Module".into(), "local-task".into());
+    h.insert("X-Agent-Runtime".into(), "local-agent".into());
+    h.insert("X-Stainless-Lang".into(), "js".into());
+    h.insert("X-Stainless-Package-Version".into(), "7.39.0".into());
+    h.insert("X-Stainless-OS".into(), "Windows".into());
+    h.insert("X-Stainless-Arch".into(), "x64".into());
+    h.insert("X-Stainless-Runtime".into(), "node".into());
+    h.insert("X-Stainless-Runtime-Version".into(), "v22.21.1".into());
+    h.insert("X-Stainless-Retry-Count".into(), "0".into());
+    // X-Client-* 身份头（国际版产品段 workbuddy-ai）。
+    h.insert("X-Client-Version".into(), ver.into());
+    h.insert("X-Client-Platform".into(), "windows".into());
+    h.insert(
+        "X-Client-Product".into(),
+        if is_intl { "workbuddy-ai" } else { "WorkBuddy" }.into(),
+    );
+
+    // 身份头（桌面端 5.13.x 个人号也发）。
+    if !uid.is_empty() {
+        h.insert("X-Auth-Method".into(), "bearer".into());
+        // X-Userinfo = base64(JSON{uin, token_source})。
+        use base64::Engine as _;
+        let payload = format!("{{\"uin\":\"{uid}\",\"token_source\":\"bearer\"}}");
+        let b64 = base64::engine::general_purpose::STANDARD.encode(payload.as_bytes());
+        h.insert("X-Userinfo".into(), b64);
+    }
+
+    // 会话头族。
     let turn_key = turn_stable_key(body);
     let conv_req = stable_or_hex(&turn_key, "req");
     let msg = stable_or_hex(&turn_key, "msg");
-    // 会话主键头必发，对齐官方客户端的带横线 UUID 形态。
     h.insert("X-Conversation-ID".into(), uuid::Uuid::new_v4().to_string());
     h.insert("X-Conversation-Request-ID".into(), conv_req.clone());
     h.insert("X-Conversation-Message-ID".into(), msg.clone());
     h.insert("X-Request-ID".into(), msg.clone());
+    // X-Root-Request-ID：会话根（与轮级分离）；无会话源时回落轮级。
     h.insert("X-Root-Request-ID".into(), conv_req.clone());
     h.insert("X-Trace-ID".into(), conv_req.clone());
-    // span id 为 16 hex（8 字节），trace id 为 32 hex（16 字节）—— OTEL 规范。
+    // span id：每次独立 16 hex（不是 msg 的时间戳前缀）。
     let span = msg[..16].to_string();
-    // W3C traceparent：`00-<32位traceid>-<16位spanid>-01`。官方
-    // `injectOtelSpanHeaders` 每次模型请求注入整套（traceparent/b3/X-B3-*），
-    // 三者必须是同一份 trace/span，互相矛盾比不发更容易被识别。
+    let parent_span = parent_span_id(uid, &conv_req);
     h.insert(
         "traceparent".into(),
         format!("00-{}-{}-01", conv_req, span),
     );
-    // 单头 b3：`<traceId32>-<spanId16>-<1|0>`。
-    h.insert("b3".into(), format!("{}-{}-1", conv_req, span));
-    h.insert("X-B3-TraceId".into(), conv_req);
+    // 单头 b3：4 段带 parent。
+    h.insert(
+        "b3".into(),
+        format!("{}-{}-1-{}", conv_req, span, parent_span),
+    );
+    h.insert("X-B3-TraceId".into(), conv_req.clone());
     h.insert("X-B3-SpanId".into(), span);
+    h.insert("X-B3-ParentSpanId".into(), parent_span.clone());
     h.insert("X-B3-Sampled".into(), "1".into());
+
+    // baggage（8 段，顺序固定）。
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    h.insert(
+        "baggage".into(),
+        format!(
+            "buddyId=,buddyName=,workbuddy.prompt_request_id={},workbuddy.client_send_time={},codebuddy.session_id={},workbuddy.client_platform=pc,codebuddy.conversation_request_id={},x-agent-intent=craft",
+            conv_req,
+            now_ms,
+            h.get("X-Conversation-ID").map(String::as_str).unwrap_or(""),
+            conv_req
+        ),
+    );
+    h
+}
+
+/// 会话级稳定父 span：`sha256(uid + conv_req)` 取前 16 hex。
+fn parent_span_id(uid: &str, conv_req: &str) -> String {
+    use sha2::{Digest, Sha256};
+    use std::fmt::Write as _;
+    let mut hasher = Sha256::new();
+    hasher.update(format!("wb:pspan:{uid}:{conv_req}").as_bytes());
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(32);
+    for b in &digest[..8] {
+        write!(hex, "{b:02x}").ok();
+    }
+    hex
+}
+
+/// 组装 RPC/REST 出站头（模型列表等非 chat 请求）。
+///
+/// 参考项目 RPC 链：国际版 UA 用 `workbuddy-ai` slug，国内版用 `WorkBuddy`；
+/// 不发 chat 专属头（X-Stainless-* / baggage / X-Agent-* 等）。
+fn rpc_headers(acc: &Value) -> HashMap<String, String> {
+    let mut h = HashMap::new();
+    let uid = acc.get("uid").and_then(Value::as_str).unwrap_or("");
+    let at = acc.get("access_token").and_then(Value::as_str).unwrap_or("");
+    let is_intl = edition_of(acc) == Edition::International;
+    let ver = client_version_for(is_intl);
+    let brand = if is_intl { "workbuddy-ai" } else { "WorkBuddy" };
+
+    h.insert("Content-Type".into(), "application/json".into());
+    h.insert("Accept".into(), "application/json".into());
+    h.insert(
+        "User-Agent".into(),
+        format!("{brand}/{ver} {brand}/{ver} CLI/{DEFAULT_CLI_VERSION}"),
+    );
+    if !at.is_empty() {
+        h.insert("Authorization".into(), format!("Bearer {at}"));
+    }
+    if !uid.is_empty() {
+        h.insert("X-User-Id".into(), uid.into());
+    }
+    if is_intl {
+        h.insert("X-Domain".into(), "www.workbuddy.ai".into());
+    } else {
+        h.insert("X-Domain".into(), upstream_endpoint(acc).into());
+    }
+    h.insert("X-Product".into(), "SaaS".into());
+    h.insert("X-IDE-Name".into(), "WorkBuddy".into());
+    h.insert("X-IDE-Type".into(), "WorkBuddy".into());
+    h.insert("X-IDE-Version".into(), ver.into());
+    h.insert("X-Client-Version".into(), ver.into());
+    h.insert("X-Client-Platform".into(), "windows".into());
+    h.insert(
+        "X-Client-Product".into(),
+        if is_intl { "workbuddy-ai" } else { "WorkBuddy" }.into(),
+    );
     h
 }
 
@@ -1253,7 +1369,7 @@ async fn fetch_edition_models(
         .build()
         .map_err(|e| e.to_string())?;
     let mut req = client.get(&url);
-    for (k, v) in chat_headers(&acc, None) {
+    for (k, v) in rpc_headers(&acc) {
         req = req.header(k, v);
     }
     let resp = req.send().await.map_err(|e| format!("请求上游失败：{e}"))?;
