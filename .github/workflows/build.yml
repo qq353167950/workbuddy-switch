@@ -245,6 +245,16 @@ jobs:
           printf '//registry.npmjs.org/:_authToken=%s\n' "$NPM_TOKEN" > .npmrc
           npm publish --access public --registry=https://registry.npmjs.org
 
+      # 准备 Agent Companion 的 runtime 二进制 → src-tauri/binaries/agent-studio-runtime-<target>
+      # tauri-build 的 externalBin 会在构建时按 target 找这个文件（缺了 Linux 上会 panic
+      # 「IsADirectory」/找不到，导致整个 Build desktop app 失败）。
+      - name: Prepare Agent Companion runtime
+        if: vars.PUBLISH_APP != 'false'
+        shell: bash
+        env:
+          AGENT_COMPANION_TARGET: ${{ matrix.target }}
+        run: node scripts/prepare-agent-companion.mjs build
+
       # 桌面 App（mac app / nsis exe / deb + AppImage）
       # 仓库变量 PUBLISH_APP=false 时整段跳过：纯 npm/CLI 改动可只发 npm 不发桌面 App；
       # 恢复为 true 后重跑本工作流即可幂等补发（与 PUBLISH_NPM 对称）。
