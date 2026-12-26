@@ -479,9 +479,6 @@ fn chat_url(acc: &Value) -> String {
     format!("{}/v2/chat/completions", upstream_endpoint(acc))
 }
 
-fn models_url(acc: &Value) -> String {
-    format!("{}/v2/enterprises/personal/models", upstream_endpoint(acc))
-}
 
 /// 位掩码：某个模型出现在**哪几档**的模型列表里。
 const MASK_DOMESTIC: u8 = 1 << 0;
@@ -1866,6 +1863,16 @@ async fn pick_account_of(cfg: &ProxyConfig, edition: Option<Edition>) -> Option<
     }
 }
 
+/// 模型目录端点候选序列（按顺序试，前一个 404/非 2xx 才换下一个）。
+///
+/// 参考项目实测：`/v2/enterprises/personal/models` 优先（200 含完整模型表），
+/// `/console/enterprises/personal/models` 作兜底 —— 国际版可能只有开 `/console`
+/// 这个路径存在（两档网关路由不同），只试一个就会 404 Route Not Found。
+const MODEL_PATH_CANDIDATES: [&str; 2] = [
+    "/v2/enterprises/personal/models",
+    "/console/enterprises/personal/models",
+];
+
 /// 拉某一档的模型列表（用**该档自己的账号**）。
 ///
 /// 返回 `(ids, 来源说明, 来源 URL)`；成功时顺手把「模型 → 版本」写进路由表，
@@ -1880,28 +1887,52 @@ async fn fetch_edition_models(
             edition.label()
         )
     })?;
-    let url = models_url(&acc);
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(20))
         .build()
         .map_err(|e| e.to_string())?;
-    let mut req = client.get(&url);
-    for (k, v) in ordered_chat_headers(&rpc_headers(&acc)) {
-        req = req.header(k, v);
+    // 多路径候选：`/v2/...` 优先，404/非 2xx 才换 `/console/...`。
+    // 记录最后一次失败原因，全部失败时把它回给用户。
+    let mut last_err = String::new();
+    for path in MODEL_PATH_CANDIDATES {
+        let url = format!("{}{}", upstream_endpoint(&acc), path);
+        let mut req = client.get(&url);
+        for (k, v) in ordered_chat_headers(&rpc_headers(&acc)) {
+            req = req.header(k, v);
+        }
+        let resp = match req.send().await {
+            Ok(r) => r,
+            Err(e) => {
+                last_err = format!("请求上游失败：{e}");
+                continue;
+            }
+        };
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            last_err = format!("上游返回 {status}：{}", cut_text(&text, 160));
+            continue;
+        }
+        let v: Value = match serde_json::from_str(&text) {
+            Ok(v) => v,
+            Err(e) => {
+                last_err = format!("上游返回不是 JSON：{e}");
+                continue;
+            }
+        };
+        let ids = parse_model_ids_raw(&v);
+        if ids.is_empty() {
+            last_err = "上游没有返回任何模型".to_string();
+            continue;
+        }
+        remember_model_routes(edition, &ids);
+        return Ok((ids, "上游".to_string(), url));
     }
-    let resp = req.send().await.map_err(|e| format!("请求上游失败：{e}"))?;
-    let status = resp.status();
-    let text = resp.text().await.unwrap_or_default();
-    if !status.is_success() {
-        return Err(format!("上游返回 {status}：{}", cut_text(&text, 160)));
-    }
-    let v: Value = serde_json::from_str(&text).map_err(|e| format!("上游返回不是 JSON：{e}"))?;
-    let ids = parse_model_ids_raw(&v);
-    if ids.is_empty() {
-        return Err("上游没有返回任何模型".to_string());
-    }
-    remember_model_routes(edition, &ids);
-    Ok((ids, "上游".to_string(), url))
+    Err(if last_err.is_empty() {
+        "上游模型列表全部候选路径都失败".to_string()
+    } else {
+        last_err
+    })
 }
 
 /// 「获取模型ID」：按版本分别拉。
