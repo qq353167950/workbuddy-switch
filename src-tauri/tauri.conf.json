@@ -45,7 +45,7 @@
       "icons/icon.ico"
     ],
     "externalBin": [
-      "binaries/agent-studio-runtime"
+      "binaries/wb-agent-runtime"
     ]
   },
   "plugins": {

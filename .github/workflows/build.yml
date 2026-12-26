@@ -245,9 +245,15 @@ jobs:
           printf '//registry.npmjs.org/:_authToken=%s\n' "$NPM_TOKEN" > .npmrc
           npm publish --access public --registry=https://registry.npmjs.org
 
-      # 准备 Agent Companion 的 runtime 二进制 → src-tauri/binaries/agent-studio-runtime-<target>
-      # tauri-build 的 externalBin 会在构建时按 target 找这个文件（缺了 Linux 上会 panic
-      # 「IsADirectory」/找不到，导致整个 Build desktop app 失败）。
+      # 准备 Agent Companion 的 runtime 二进制 → src-tauri/binaries/wb-agent-runtime-<target>
+      # tauri-build 的 externalBin 会在构建时按 target 找这个文件（缺了会报找不到，
+      # 整个 Build desktop app 失败）。
+      #
+      # 注意：sidecar 名不能和任何 Cargo 依赖 crate 同名。原名 agent-studio-runtime 与
+      # vendor 里的依赖 crate 同名，在 Linux 上 tauri-build 的 copy_binaries 会摸到
+      # target/<triple>/release/build/agent-studio-runtime 这个目录（crate 构建目录）并
+      # 调用 fs::remove_file → panic "Is a directory"（tauri-apps/tauri#15849）。
+      # Windows 因为产物带 .exe 后缀碰巧不撞，Linux/macOS 必撞。故改名为 wb-agent-runtime。
       - name: Prepare Agent Companion runtime
         if: vars.PUBLISH_APP != 'false'
         shell: bash
