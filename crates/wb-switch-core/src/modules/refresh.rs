@@ -35,6 +35,49 @@ fn refresh_lock_for(uid: &str) -> std::sync::Arc<tokio::sync::Mutex<()>> {
         .clone()
 }
 
+/// 锁键：uid 非空用 uid；uid 缺失时回退用 id（再没有就给一个常量键）。
+///
+/// 🔴 之前直接 `unwrap_or("")`：**所有 uid 缺失的账号都会挤进同一把锁**，而且锁内
+/// 复查的匹配条件 `a.get("uid") == account.get("uid")` 在两边都是 `None` 时为 true
+/// → 会把**别人的**记录当成自己的「已刷新」，返回对方的 token → 用错号打上游 →
+/// 401。真实数据里 uid 都有且唯一，但账号导入 / 手工编辑丢字段时会撞上。
+fn refresh_lock_key(account: &Value) -> String {
+    let non_empty = |v: Option<&Value>| {
+        v.and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+    if let Some(uid) = non_empty(account.get("uid")) {
+        return format!("uid:{uid}");
+    }
+    if let Some(id) = non_empty(account.get("id")) {
+        return format!("id:{id}");
+    }
+    "unknown".to_string()
+}
+
+/// 两条账号记录是不是同一个账号（锁内复查用）。
+///
+/// 不再直接比 `a.get("uid") == account.get("uid")`：两边都缺 uid 时那是 `None == None`
+/// → 误判成同一账号。这里 uid 都非空才按 uid 比，否则回退按 id 比，再没有就 false。
+fn same_refresh_target(a: &Value, b: &Value) -> bool {
+    let non_empty = |v: &Value, key: &str| {
+        v.get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+    if let (Some(x), Some(y)) = (non_empty(a, "uid"), non_empty(b, "uid")) {
+        return x == y;
+    }
+    matches!(
+        (non_empty(a, "id"), non_empty(b, "id")),
+        (Some(x), Some(y)) if x == y
+    )
+}
+
 /// 刷新接口 URL：域名与路径前缀都按账号自身档位选（缺档位字段 → 国内版，零回归）。
 fn refresh_url(account: &Value) -> String {
     let variant = crate::modules::account::variant_of(account);
@@ -78,26 +121,33 @@ pub async fn refresh_account_token(mut account: Value) -> Value {
         return account;
     }
 
-    // 🔴 single-flight：按 uid 串行化。refresh token 是一次性的 —— 并发两次刷新
-    // 会让第二次用已作废的旧 RT 打上游 → `invalid_grant: refresh token revoked`
-    // → 整个 session 被吊销（实测踩过）。抢到锁后先复查「是否已被别人刷新过」。
-    let lock = refresh_lock_for(
-        account
-            .get("uid")
-            .and_then(|v| v.as_str())
-            .unwrap_or(""),
-    );
+    // 🔴 single-flight：按「账号身份键」串行化（uid 非空用 uid，缺 uid 回退 id）。
+    // refresh token 是一次性的 —— 并发两次刷新会让第二次用已作废的旧 RT 打上游
+    // → `invalid_grant: refresh token revoked` → 整个 session 被吊销（实测踩过）。
+    // 抢到锁后先复查「是否已被别人刷新过」。
+    let lock = refresh_lock_for(&refresh_lock_key(&account));
     let _guard = lock.lock().await;
-    // 复查：如果落盘里的 access_token 已经不是我快照的这个（别人刷新过了），
-    // 直接返回落盘的新值，不再打一次上游。
-    if let Some(snap) = previous_access_token.as_deref() {
-        if let Some(fresh) = load_accounts()
-            .into_iter()
-            .find(|a| a.get("uid") == account.get("uid"))
-        {
-            if fresh.get("access_token").and_then(|v| v.as_str()) != Some(snap) {
-                return fresh;
-            }
+    // 复查：落盘的那条若已经被别人刷新过（access_token 变了，**或 refresh_token
+    // 换了/没了**），直接返回落盘的新值，不再打一次上游。
+    //
+    // 之前只在 `previous_access_token == Some(...)` 时复查，且只比 access_token：
+    //   - 快照没有 access_token（刚采集/登录的中间态）→ 整个复查被跳过，会用旧 RT 再打；
+    //   - 只比 access_token 不够：若别人的刷新把 RT 换新而 access_token 恰好相同，
+    //     也认不出「已被刷过」。
+    // 现在改成：只要落盘的 RT 与我手里这把不同（或 access_token 变了）就认为已刷新。
+    if let Some(fresh) = load_accounts()
+        .into_iter()
+        .find(|a| same_refresh_target(a, &account))
+    {
+        let fresh_at = fresh.get("access_token").and_then(Value::as_str);
+        let fresh_rt = fresh.get("refresh_token").and_then(Value::as_str);
+        let access_changed = previous_access_token
+            .as_deref()
+            .map(|snap| fresh_at != Some(snap))
+            .unwrap_or(false);
+        let rt_changed = fresh_rt != Some(rt.as_str());
+        if access_changed || rt_changed {
+            return fresh;
         }
     }
 
@@ -330,5 +380,64 @@ mod tests {
             // 刷新不带 platform 查询参数/头：官方刷新同样不带（research §2 已推翻旧假设）。
             assert!(!headers.contains_key("platform"));
         }
+    }
+
+    /// 锁键：uid 优先；uid 缺失回退 id；全缺给常量键（不会撞别人的 uid 桶）。
+    #[test]
+    fn refresh_lock_key_falls_back_to_id() {
+        assert_eq!(
+            refresh_lock_key(&json!({"uid": "u-1", "id": "id-1"})),
+            "uid:u-1"
+        );
+        assert_eq!(
+            refresh_lock_key(&json!({"id": "id-1"})),
+            "id:id-1"
+        );
+        assert_eq!(
+            refresh_lock_key(&json!({"uid": "  ", "id": "id-1"})),
+            "id:id-1"
+        );
+        assert_eq!(refresh_lock_key(&json!({})), "unknown");
+        // 两个不同账号不能落到同一把锁（除非 uid 都真的缺）
+        assert_ne!(
+            refresh_lock_key(&json!({"uid": "u-1"})),
+            refresh_lock_key(&json!({"uid": "u-2"}))
+        );
+        assert_ne!(
+            refresh_lock_key(&json!({"id": "id-1"})),
+            refresh_lock_key(&json!({"id": "id-2"}))
+        );
+    }
+
+    /// 锁内复查的「同一账号」判定：两边都缺 uid 时不能再算同一账号（旧实现
+    /// `a.get("uid") == account.get("uid")` 在两边都为 None 时是 true → 串号）。
+    #[test]
+    fn same_refresh_target_does_not_merge_missing_uids() {
+        // 同 uid → 同账号
+        assert!(same_refresh_target(
+            &json!({"uid": "u-1"}),
+            &json!({"uid": "u-1"})
+        ));
+        // 不同 uid → 不同账号
+        assert!(!same_refresh_target(
+            &json!({"uid": "u-1"}),
+            &json!({"uid": "u-2"})
+        ));
+        // 两边都没有 uid → **不能**判同一（旧实现会误判成同一 → 拿错号）
+        assert!(!same_refresh_target(&json!({}), &json!({})));
+        // 缺 uid 时回退按 id
+        assert!(same_refresh_target(
+            &json!({"id": "id-1"}),
+            &json!({"id": "id-1"})
+        ));
+        assert!(!same_refresh_target(
+            &json!({"id": "id-1"}),
+            &json!({"id": "id-2"})
+        ));
+        // 一边有 uid 一边没有 → 回退比 id（不同 → false）
+        assert!(!same_refresh_target(
+            &json!({"uid": "u-1", "id": "id-1"}),
+            &json!({"id": "id-2"})
+        ));
     }
 }

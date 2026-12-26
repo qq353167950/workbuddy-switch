@@ -151,11 +151,14 @@ pub fn merge_import_records(
 }
 
 /// 导入：读账号库 → 合并 → 写回，返回计数。
+///
+/// 整段在账号库写锁内（`with_accounts_try_mut`）：导入期间并发刷新落盘的
+/// 新 token 不会被导入用的旧快照覆盖回旧值。
 pub fn import_accounts(text: &str, indexes: &[usize]) -> Result<ImportResult, String> {
-    let mut accounts = account::load_accounts();
-    let result = merge_import_records(&mut accounts, text, indexes)?;
-    account::save_accounts(&accounts).map_err(|e| format!("保存账号库失败：{e}"))?;
-    Ok(result)
+    account::with_accounts_try_mut(|accounts| {
+        let result = merge_import_records(accounts, text, indexes)?;
+        Ok((result, true))
+    })
 }
 
 /// 纯函数：从账号列表中挑出 id 命中的完整记录（含 token）。

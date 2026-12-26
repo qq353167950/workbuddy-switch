@@ -469,7 +469,11 @@ async fn take_account(pool: &Pool, _cfg: &ProxyConfig, want: Option<Edition>) ->
             }
         }
     }
-    let _ = upsert_account(&acc);
+    // 🔴 不再在这里 `upsert_account(&acc)`：`acc` 是从盘上刚读出来的（未刷新时与盘
+    // 一致，写回无意义），而刷新成功时 `refresh_account_token` 内部已经落盘过。
+    // 这个无条件写盘只会制造「用旧快照把别人刚刷的新 token 覆盖回旧值」的竞态窗口
+    // —— 下一个请求拿旧 access_token 打上游 → 401 → 拿已作废的旧 RT 去刷新 →
+    // `invalid_grant: refresh token revoked` → 整个 session 被吊销。
     Some(acc)
 }
 
@@ -1096,11 +1100,12 @@ fn is_gateway_unauthorized(status: u16, text: &str) -> bool {
             return false;
         }
     }
-    // 网关页：HTML / openresty / APISIX 字样。
-    text.contains("401 Authorization Required")
-        || text.contains("openresty")
-        || text.contains("APISIX")
-        || text.contains("<html")
+    // 其余 401 一律视作「token 被上游判无效」：
+    //   - 网关 HTML 页（实测 APISIX：含 401 Authorization Required / openresty / APISIX）
+    //   - 空 body / 非标准 JSON（如 `{"message":"Unauthorized"}`，此前会漏判 → 不刷新 → 直接失败）
+    // 放宽前只认 HTML 关键字，网关换一种响应形态就漏判，401 直接回给客户端还把号 cooldown
+    // 120s。放宽后宁可多刷一次：有 refresh single-flight + 只重试一次 兜底。
+    true
 }
 
 /// 调试落盘开关：`~/.wb-switch/DEBUG_DUMP` **存在**时，把发往上游的真实请求体
@@ -1893,40 +1898,77 @@ async fn fetch_edition_models(
         .map_err(|e| e.to_string())?;
     // 多路径候选：`/v2/...` 优先，404/非 2xx 才换 `/console/...`。
     // 记录最后一次失败原因，全部失败时把它回给用户。
+    //
+    // 🔴 401 特殊处理：与 chat 链 (`is_gateway_unauthorized`) 一致 —— token 被
+    // 上游判无效（但 `expiresAt` 还没到，所以 pick_account_of 不会提前刷）时，
+    // 先 refresh 一次再重试；refresh 也回 needs_relogin 才认命。否则模型列表
+    // 就会直接 401 失败，前端看起来像「账号挂了」。
+    let mut acc = acc;
+    let mut auth_refresh_retry = 0usize;
     let mut last_err = String::new();
     for path in MODEL_PATH_CANDIDATES {
-        let url = format!("{}{}", upstream_endpoint(&acc), path);
-        let mut req = client.get(&url);
-        for (k, v) in ordered_chat_headers(&rpc_headers(&acc)) {
-            req = req.header(k, v);
-        }
-        let resp = match req.send().await {
-            Ok(r) => r,
-            Err(e) => {
-                last_err = format!("请求上游失败：{e}");
-                continue;
+        'path: loop {
+            let url = format!("{}{}", upstream_endpoint(&acc), path);
+            let mut req = client.get(&url);
+            for (k, v) in ordered_chat_headers(&rpc_headers(&acc)) {
+                req = req.header(k, v);
             }
-        };
-        let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
-        if !status.is_success() {
-            last_err = format!("上游返回 {status}：{}", cut_text(&text, 160));
-            continue;
-        }
-        let v: Value = match serde_json::from_str(&text) {
-            Ok(v) => v,
-            Err(e) => {
-                last_err = format!("上游返回不是 JSON：{e}");
-                continue;
+            let resp = match req.send().await {
+                Ok(r) => r,
+                Err(e) => {
+                    last_err = format!("请求上游失败：{e}");
+                    break 'path;
+                }
+            };
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            if !status.is_success() {
+                if is_gateway_unauthorized(status.as_u16(), &text) && auth_refresh_retry < 1 {
+                    auth_refresh_retry += 1;
+                    eprintln!(
+                        "[反代] 模型列表网关 401（token 被判无效），尝试 refresh 后重试 \
+                         (edition={})",
+                        edition.label()
+                    );
+                    match tokio::time::timeout(
+                        Duration::from_secs(30),
+                        refresh_account_token(acc.clone()),
+                    )
+                    .await
+                    {
+                        Ok(refreshed)
+                            if refreshed.get("needs_relogin").and_then(Value::as_bool) != Some(true) =>
+                        {
+                            acc = refreshed;
+                            continue 'path; // 用新 token 重发同一个 path
+                        }
+                        _ => {
+                            last_err = format!(
+                                "上游返回 {status}（token 被判无效，refresh 后仍不可用）：{}",
+                                cut_text(&text, 160)
+                            );
+                            break 'path;
+                        }
+                    }
+                }
+                last_err = format!("上游返回 {status}：{}", cut_text(&text, 160));
+                break 'path;
             }
-        };
-        let ids = parse_model_ids_raw(&v);
-        if ids.is_empty() {
-            last_err = "上游没有返回任何模型".to_string();
-            continue;
+            let v: Value = match serde_json::from_str(&text) {
+                Ok(v) => v,
+                Err(e) => {
+                    last_err = format!("上游返回不是 JSON：{e}");
+                    break 'path;
+                }
+            };
+            let ids = parse_model_ids_raw(&v);
+            if ids.is_empty() {
+                last_err = "上游没有返回任何模型".to_string();
+                break 'path;
+            }
+            remember_model_routes(edition, &ids);
+            return Ok((ids, "上游".to_string(), url));
         }
-        remember_model_routes(edition, &ids);
-        return Ok((ids, "上游".to_string(), url));
     }
     Err(if last_err.is_empty() {
         "上游模型列表全部候选路径都失败".to_string()
@@ -4181,5 +4223,31 @@ mod tests {
     fn parse_model_ids_raw_returns_empty_when_nothing() {
         assert!(parse_model_ids_raw(&json!({})).is_empty());
         assert!(parse_model_ids_raw(&json!({"data": {"agents": []}})).is_empty());
+    }
+
+    /// 401 判定：网关 HTML 页 / 空 body / 非标准 JSON 都要认成「token 被判无效」；
+    /// 带业务信封（有 code）的 401 不算（那是业务码，不该触发 refresh）。
+    #[test]
+    fn is_gateway_unauthorized_covers_html_and_plain_401() {
+        // 实测 APISIX 401 页（无效 token 真实返回）
+        let html = "<html><head><title>401 Authorization Required</title></head>\
+                    <body><center>openresty</center><a>APISIX</a></body></html>";
+        assert!(is_gateway_unauthorized(401, html));
+        // 空 body / 非标准 JSON（`{"message":"Unauthorized"}`，无 code）
+        assert!(is_gateway_unauthorized(401, ""));
+        assert!(is_gateway_unauthorized(401, r#"{"message":"Unauthorized"}"#));
+        // 业务信封（code / data.code）→ 不是网关 401
+        assert!(!is_gateway_unauthorized(
+            401,
+            r#"{"code":12153,"message":"invalid_grant"}"#
+        ));
+        assert!(!is_gateway_unauthorized(
+            401,
+            r#"{"data":{"code":14102,"msg":"x"}}"#
+        ));
+        // 非 401 一律 false
+        assert!(!is_gateway_unauthorized(403, html));
+        assert!(!is_gateway_unauthorized(400, html));
+        assert!(!is_gateway_unauthorized(200, "ok"));
     }
 }

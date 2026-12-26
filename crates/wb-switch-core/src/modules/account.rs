@@ -49,6 +49,61 @@ fn save_accounts_to_path(path: &Path, accounts: &[Value]) -> std::io::Result<()>
     atomic_write(path, &content)
 }
 
+// ---------------------------------------------------------------- 账号库写锁
+
+/// 账号库的进程级写锁：**任何「读整份 → 改一条 → 写回整份」的序列都必须持它**。
+///
+/// 背景（实测踩过）：`accounts.json` 是**单个整份文件**，读-改-写之间没有互斥时，
+/// 两个并发协程会各拿一份旧快照，后写的把先写的（刚刷新的）新 token 覆盖回旧值。
+/// 下一个请求拿旧 access_token 打上游 → 网关 401 → 拿**已作废的旧 refresh
+/// token** 去刷新 → `invalid_grant: refresh token revoked` → 整个 session 被吊销。
+///
+/// 只在**本进程内**生效（本工具是单进程）。取锁时 panic 也要能继续
+/// （`unwrap_or_else(|e| e.into_inner())`），别让一次 panic 把所有账号写锁死。
+static ACCOUNT_STORE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// 持账号库写锁（不可重入：持锁期间**不得**再调 [`save_accounts`] 这类会取锁的公开函数，
+/// 要用同一个 guard 里的 `_unlocked` 版本）。
+pub(crate) fn lock_account_store() -> std::sync::MutexGuard<'static, ()> {
+    ACCOUNT_STORE_LOCK
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+}
+
+/// 内部：不加锁写盘（调用方必须已经持有 [`ACCOUNT_STORE_LOCK`]）。
+fn save_accounts_locked(accounts: &[Value]) -> std::io::Result<()> {
+    save_accounts_to_path(&accounts_file(), accounts)
+}
+
+/// 在账号库写锁内做「load → 修改 → save」的整段原子操作。
+///
+/// 返回 `None` 表示闭包决定「不用写」（比如没找到那条账号）。
+pub fn with_accounts_mut<R>(f: impl FnOnce(&mut Vec<Value>) -> R) -> std::io::Result<R> {
+    let _guard = lock_account_store();
+    let mut accounts = load_accounts();
+    let out = f(&mut accounts);
+    save_accounts_locked(&accounts)?;
+    Ok(out)
+}
+
+/// 同上，但由闭包自己决定要不要写盘：返回 `Result<(R, bool), E>`，第二项为 false 时不写。
+///
+/// 闭包用 `Result` 返回（可在内部用 `?`）；出错时不写盘、把错误原样抛出。
+pub fn with_accounts_try_mut<R, E>(
+    f: impl FnOnce(&mut Vec<Value>) -> Result<(R, bool), E>,
+) -> Result<R, E>
+where
+    E: From<String>,
+{
+    let _guard = lock_account_store();
+    let mut accounts = load_accounts();
+    let (out, dirty) = f(&mut accounts)?;
+    if dirty {
+        save_accounts_locked(&accounts).map_err(|e| E::from(format!("保存账号库失败：{e}")))?;
+    }
+    Ok(out)
+}
+
 fn find_account_in(accounts: &[Value], account_id: &str) -> Option<Value> {
     accounts
         .iter()
@@ -85,8 +140,13 @@ pub fn load_accounts_at(path: &Path) -> Vec<Value> {
 }
 
 /// 写回账号库（原子写），保持原 JSON 数组结构。
+///
+/// **会取账号库写锁**（见 [`ACCOUNT_STORE_LOCK`]）。已经在锁内（`with_accounts_mut` /
+/// `upsert_account` 等）时不要调它 —— 用内部的 `save_accounts_locked`，否则同线程
+/// 二次取 std Mutex 会死锁。
 pub fn save_accounts(accounts: &[Value]) -> std::io::Result<()> {
-    save_accounts_to_path(&accounts_file(), accounts)
+    let _guard = lock_account_store();
+    save_accounts_locked(accounts)
 }
 
 /// 按 id 或 uid 查找账号。
@@ -318,19 +378,24 @@ pub fn upsert_collected_account(accounts: &mut Vec<Value>, mut collected: Value)
     collected
 }
 
-/// 使用统一身份规则保存采集到的账号。
+/// 使用统一身份规则保存采集到的账号。（load→改→写全程在账号库写锁内）
 pub fn save_collected_account(collected: Value) -> std::io::Result<Value> {
+    let _guard = lock_account_store();
     let mut accounts = load_accounts();
     let saved = upsert_collected_account(&mut accounts, collected);
-    save_accounts(&accounts)?;
+    save_accounts_locked(&accounts)?;
     Ok(saved)
 }
 
 /// 按 id 覆盖；id 缺失或未命中时按 uid 回退覆盖，仍未命中则补 id 追加。
+///
+/// 整体持 [`ACCOUNT_STORE_LOCK`]：并发 refresh 各自落盘时不会互相把刚写入的新
+/// token 覆盖回旧值（那会让下一个请求拿旧 token → 401 → 旧 RT 被吊销）。
 pub fn upsert_account(updated: &Value) -> std::io::Result<()> {
+    let _guard = lock_account_store();
     let mut accounts = load_accounts();
     upsert_account_in(&mut accounts, updated);
-    save_accounts(&accounts)
+    save_accounts_locked(&accounts)
 }
 
 /// 备注长度上限（字符数），与前端输入框 maxLength 保持一致。
@@ -341,9 +406,10 @@ const NOTE_MAX_CHARS: usize = 24;
 /// 只触碰本地展示字段，不修改 uid / token / profile_raw 等官方数据。
 /// 先整体校验再写入，避免部分更新。返回更新后的 `account_meta`。
 pub fn update_account_display(account_id: &str, patch: &Value) -> Result<Value, String> {
+    let _guard = lock_account_store();
     let mut accounts = load_accounts();
     let updated = update_account_display_in(&mut accounts, account_id, patch)?;
-    save_accounts(&accounts).map_err(|error| error.to_string())?;
+    save_accounts_locked(&accounts).map_err(|error| error.to_string())?;
     Ok(account_meta(&updated))
 }
 
@@ -513,8 +579,9 @@ pub fn build_auth_headers(account: &Value) -> HashMap<String, String> {
     headers
 }
 
-/// 删除账号（按 id）。
+/// 删除账号（按 id）。（load→改→写全程在账号库写锁内）
 pub fn delete_account(account_id: &str) -> Result<(), String> {
+    let _guard = lock_account_store();
     delete_account_from_path(&accounts_file(), account_id)
 }
 

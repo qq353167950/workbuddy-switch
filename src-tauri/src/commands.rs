@@ -438,15 +438,12 @@ pub async fn detect_codebuddy_ide_account() -> Result<Value, String> {
 }
 
 /// DELETE /api/delete —— 删除账号。
+///
+/// 直接复用 `account::delete_account`：它内部把 load→删除→写回整段放在账号库写锁内，
+/// 避免和后台 token 刷新并发时丢写（把别人刚刷的新 token 覆盖回旧值）。
 #[tauri::command]
 pub fn delete_account(account_id: String) -> Result<Value, String> {
-    let mut accounts = account::load_accounts();
-    let before = accounts.len();
-    accounts.retain(|a| a.get("id").and_then(|v| v.as_str()) != Some(account_id.as_str()));
-    if accounts.len() == before {
-        return Err("账号不存在".to_string());
-    }
-    account::save_accounts(&accounts).map_err(|e| e.to_string())?;
+    account::delete_account(&account_id)?;
     Ok(json!({ "ok": true }))
 }
 
@@ -1528,24 +1525,32 @@ pub fn get_proxy_status() -> Value {
 /// 设置账号分组："desktop"=桌面端 / "proxy"=反代API / ""=未分组。
 #[tauri::command]
 pub fn set_account_group(account_id: String, group: String) -> Result<Value, String> {
-    let mut accounts = account::load_accounts();
-    let pos = accounts
-        .iter()
-        .position(|a| a.get("id").and_then(Value::as_str) == Some(account_id.as_str()))
-        .ok_or_else(|| "账号不存在".to_string())?;
-
     let g = group.trim().to_string();
     if !g.is_empty() && g != "desktop" && g != "proxy" {
         return Err(format!("未知分组：{g}"));
     }
-    if let Some(obj) = accounts[pos].as_object_mut() {
-        if g.is_empty() {
-            obj.remove("group");
-        } else {
-            obj.insert("group".to_string(), json!(g));
+    // 用 with_accounts_try_mut：load→改→写整段在账号库写锁内，避免并发（如
+    // 后台刷新 token）时把这处改到一半的整份文件覆盖掉别人的新 token。
+    let found = account::with_accounts_try_mut(|accounts| {
+        let Some(pos) = accounts
+            .iter()
+            .position(|a| a.get("id").and_then(Value::as_str) == Some(account_id.as_str()))
+        else {
+            return Ok((false, false));
+        };
+        if let Some(obj) = accounts[pos].as_object_mut() {
+            if g.is_empty() {
+                obj.remove("group");
+            } else {
+                obj.insert("group".to_string(), json!(g));
+            }
         }
+        Ok((true, true))
+    })
+    .map_err(|e: String| e)?;
+    if !found {
+        return Err("账号不存在".to_string());
     }
-    account::save_accounts(&accounts).map_err(|e| e.to_string())?;
     Ok(json!({ "ok": true, "id": account_id, "group": g }))
 }
 
