@@ -12,20 +12,20 @@ Agent Companion 是一款桌面悬浮会话助手。把 Codex、WorkBuddy、Code
 
 ### 在线演示
 
-[打开 GitHub Pages 在线演示](https://changexbc.github.io/agent-companion/)（只读演示；会话、项目与状态均为虚构数据，不连接 Hook / Webhook，也不打开原会话。）
+[打开 GitHub Pages 在线演示](https://qq353167950.github.io/agent-companion/)（只读演示；会话、项目与状态均为虚构数据，不连接 Hook / Webhook，也不打开原会话。）
 
 ## 快速开始
 
 ### 下载与安装
 
-在 [Releases](https://github.com/changexbc/agent-companion/releases/latest) 页面下载对应平台与芯片架构的安装包（当前版本 **0.1.0**）。下表的链接始终指向最新发布版本：
+在 [Releases](https://github.com/qq353167950/agent-companion/releases/latest) 页面下载对应平台与芯片架构的安装包（当前版本 **0.1.0**）。下表的链接始终指向最新发布版本：
 
 | 平台 | 下载 | 安装方式 |
 | --- | --- | --- |
-| macOS Apple Silicon（M 系列） | [Agent-Companion_mac-arm64.zip](https://github.com/changexbc/agent-companion/releases/latest/download/Agent-Companion_mac-arm64.zip) | 解压后把 `Agent Companion.app` 拖入「应用程序」 |
-| macOS Intel | [Agent-Companion_mac-x64.zip](https://github.com/changexbc/agent-companion/releases/latest/download/Agent-Companion_mac-x64.zip) | 同上，注意选择 Intel 版本 |
-| Windows x64 | [Agent-Companion_windows_x86_64-setup.exe](https://github.com/changexbc/agent-companion/releases/latest/download/Agent-Companion_windows_x86_64-setup.exe) | 下载后双击，按安装向导完成安装 |
-| Linux x64 | [Agent-Companion_linux_x86_64.AppImage](https://github.com/changexbc/agent-companion/releases/latest/download/Agent-Companion_linux_x86_64.AppImage) | 在文件属性中允许执行后直接运行；`.deb` 见 Releases 页（文件名带版本号），用软件安装器打开 |
+| macOS Apple Silicon（M 系列） | [Agent-Companion_mac-arm64.zip](https://github.com/qq353167950/agent-companion/releases/latest/download/Agent-Companion_mac-arm64.zip) | 解压后把 `Agent Companion.app` 拖入「应用程序」 |
+| macOS Intel | [Agent-Companion_mac-x64.zip](https://github.com/qq353167950/agent-companion/releases/latest/download/Agent-Companion_mac-x64.zip) | 同上，注意选择 Intel 版本 |
+| Windows x64 | [Agent-Companion_windows_x86_64-setup.exe](https://github.com/qq353167950/agent-companion/releases/latest/download/Agent-Companion_windows_x86_64-setup.exe) | 下载后双击，按安装向导完成安装 |
+| Linux x64 | [Agent-Companion_linux_x86_64.AppImage](https://github.com/qq353167950/agent-companion/releases/latest/download/Agent-Companion_linux_x86_64.AppImage) | 在文件属性中允许执行后直接运行；`.deb` 见 Releases 页（文件名带版本号），用软件安装器打开 |
 
 macOS 要求 **12 或更高版本**。首次打开遇到系统拦截，请参阅下方 [macOS 注意事项](#macos-注意事项)。Windows / Linux 尚未完成完整实机验收，遇到的问题欢迎在 Issues 反馈。
 
@@ -65,7 +65,7 @@ macOS 要求 **12 或更高版本**。首次打开遇到系统拦截，请参阅
 
 ## 界面预览
 
-网页演示里的悬浮栏：Codex 会话已完成、WorkBuddy 会话运行失败，两种状态都会自动弹出信息卡，头像上分别是绿色对勾与红色叉号（截图取自[在线演示](https://changexbc.github.io/agent-companion/)，数据全部为虚构）。
+网页演示里的悬浮栏：Codex 会话已完成、WorkBuddy 会话运行失败，两种状态都会自动弹出信息卡，头像上分别是绿色对勾与红色叉号（截图取自[在线演示](https://qq353167950.github.io/agent-companion/)，数据全部为虚构）。
 
 ![网页演示的悬浮栏：一个已完成的 Codex 会话与一个失败的 WorkBuddy 会话，各自弹出信息卡](docs/images/demo-rail-states.png)
 

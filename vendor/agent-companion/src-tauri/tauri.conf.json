@@ -22,7 +22,7 @@
   "plugins": {
     "updater": {
       "endpoints": [
-        "https://github.com/changexbc/agent-companion/releases/latest/download/latest.json"
+        "https://github.com/qq353167950/agent-companion/releases/latest/download/latest.json"
       ],
       "pubkey": ""
     }
