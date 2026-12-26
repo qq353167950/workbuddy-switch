@@ -96,6 +96,7 @@ jobs:
                   "update_arch": "aarch64",
                   "update_bundle": "macos",
                   "update_archive_name": "workbuddy-switch-macos-aarch64.app.tar.gz",
+                  "optional": True,
               },
               {
                   "name": "mac-x64",
@@ -108,6 +109,7 @@ jobs:
                   "update_arch": "x86_64",
                   "update_bundle": "macos",
                   "update_archive_name": "workbuddy-switch-macos-x86_64.app.tar.gz",
+                  "optional": True,
               },
               {
                   "name": "win-x64",
@@ -153,6 +155,10 @@ jobs:
   build:
     name: ${{ matrix.name }}
     needs: [select-matrix, prepare-release]
+    # mac 平台在 GitHub 免费 runner 池里可能长时间排不到（"The job was not
+    # acquired by Runner of type hosted"）→ 被 cancelled。标成 optional 后，
+    # mac 拿不到 runner 不再让整个 run 判失败，Release 照常发 Win/Linux。
+    continue-on-error: ${{ matrix.optional == true }}
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.select-matrix.outputs.matrix) }}
@@ -426,7 +432,13 @@ jobs:
   release:
     name: Publish release assets
     needs: [build, prepare-release]
-    if: needs.prepare-release.outputs.publish == 'true' && vars.PUBLISH_APP != 'false'
+    # always()：mac 这类 optional 平台失败会带得 needs 的 result 是 failure，
+    # 用默认 success() 门就会把 Release 一并跳过（这几轮 skip 就是这么来的）。
+    # 仍然保留 publish 前置条件；必需平台的完整性由 merge-update-manifests.py
+    # 的 REQUIRED_PLATFORMS 门禁兜底，win/linux 缺一个都会让 release 失败退出。
+    if: |
+      always() && needs.prepare-release.outputs.publish == 'true' && vars.PUBLISH_APP != 'false'
+      && needs.build.result != 'skipped'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -442,7 +454,10 @@ jobs:
         env:
           SIGNING_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           # 缺平台是静默故障（Linux 曾因此 18 个版本收不到更新），合并后强制校验键齐全
-          REQUIRED_PLATFORMS: darwin-aarch64,darwin-x86_64,windows-x86_64-nsis,windows-x86_64,linux-x86_64,linux-x86_64-deb,linux-x86_64-appimage
+          # darwin 两个键不再硬性必需：mac runner 在 GitHub 免费池可能长期排不到
+          # （build job 标了 optional）。mac 真跑出来时产物仍会被 artifacts/* 带上、
+          # merged manifest 也会合并进 darwin-* 平台键；win/linux 缺任一仍会失败。
+          REQUIRED_PLATFORMS: windows-x86_64-nsis,windows-x86_64,linux-x86_64,linux-x86_64-deb,linux-x86_64-appimage
         run: |
           if [ -n "$SIGNING_KEY" ]; then
             python3 scripts/merge-update-manifests.py artifacts
