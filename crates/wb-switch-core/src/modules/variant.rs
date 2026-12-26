@@ -470,7 +470,7 @@ mod tests {
 
     #[test]
     fn network_and_identity_differ_by_variant() {
-        assert_eq!(WbVariant::Cn.api_endpoint(), "https://www.codebuddy.cn");
+        assert_eq!(WbVariant::Cn.api_endpoint(), "https://www.workbuddy.cn");
         assert_eq!(WbVariant::Ai.api_endpoint(), "https://www.workbuddy.ai");
         assert_eq!(WbVariant::Cn.api_prefix(), "/v2/plugin");
         assert_eq!(WbVariant::Ai.api_prefix(), "/v2/plugin");

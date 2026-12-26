@@ -80,9 +80,12 @@ impl Edition {
     /// API 基址。**国际版必须用 workbuddy.ai**——拿国内域名去刷新国际版
     /// refresh token 会被 401 掉，这是「国际版刷新失败」的根因。
     /// 对照 changexbc/workbuddy-switch 的 `WbVariant::api_endpoint`。
+    ///
+    /// 国内版 2026-12-26 从 `https://www.codebuddy.cn` 对齐到 **`https://www.workbuddy.cn`**
+    /// （官方桌面端口径；参考项目 ChatBaseCN/BillingBaseCN/WebBaseCN 同值）。
     pub fn api_endpoint(self) -> &'static str {
         match self {
-            Edition::Domestic => "https://www.codebuddy.cn",
+            Edition::Domestic => "https://www.workbuddy.cn",
             Edition::International => "https://www.workbuddy.ai",
         }
     }

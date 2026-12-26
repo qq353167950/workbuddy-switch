@@ -16,7 +16,13 @@ use crate::modules::variant::WbVariant;
 
 // 以下三个常量是「国内版」档位的取值来源（档位取值统一见 modules/variant.rs）；
 // 新增档位差异不要再新增同类常量。
-pub const WORKBUDDY_API_ENDPOINT: &str = "https://www.codebuddy.cn";
+// 国内版 API 基址：**www.workbuddy.cn**（2026-10-28 起官方桌面端口径；对照
+// misakano7545/workbuddy2api-panel 的 ChatBaseCN/BillingBaseCN/WebBaseCN）。
+// 旧值 www.codebuddy.cn 是 CodeBuddy CLI 时代的旧域 —— 2026-12-26 实测同一
+// 账号 / 同一 token 两个域行为完全一致（models 200；chat 同 429；401 同为
+// APISIX HTML 页），所以切过来零风险。账号记录里的 `domain` 字段仍是
+// `www.codebuddy.cn`（服务端签发值，不动，见 variant.rs 的 CN_CODEBUDDY_DOMAIN）。
+pub const WORKBUDDY_API_ENDPOINT: &str = "https://www.workbuddy.cn";
 pub const WORKBUDDY_API_PREFIX: &str = "/v2/plugin";
 pub const WORKBUDDY_PLATFORM: &str = "workbuddy";
 

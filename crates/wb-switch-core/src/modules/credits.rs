@@ -475,28 +475,22 @@ fn free_packages_body() -> Value {
     })
 }
 
-/// 按账号档位/域名选本次请求的基址。
+/// 按账号档位选本次请求的基址。
 ///
 /// - 国际版：固定国际版 API 域（不做域名兜底，避免把 AI token 打到国内域）；
-/// - 国内版：保持既有 domain 逻辑（workbuddy.cn / codebuddy.cn 二选一）。
+/// - 国内版：**统一 www.workbuddy.cn**（2026-12-26 对齐官方桌面端口径）。
+///
+/// 历史：这里曾按账号 `domain` 在 workbuddy.cn / codebuddy.cn 之间二选一，注释说
+/// 「CN token 默认签发给 codebuddy.cn，发 workbuddy.cn 会因令牌域与 X-Domain 不一致
+/// 被网关拒」。**实测推翻**（2026-12-26，同一 token 两个域并行请求：models 均 200、
+/// chat 同 429、无效 token 同 APISIX HTML 401 页）—— 两域是同一套服务。
+/// 参考项目（misakano7545/workbuddy2api-panel，2026-12-25 最新）的 ChatBaseCN /
+/// BillingBaseCN / WebBaseCN 三者同为 https://www.workbuddy.cn。
 pub fn api_base_for(account: &Value) -> &'static str {
     if variant_of(account) == WbVariant::Ai {
         return WbVariant::Ai.api_endpoint();
     }
-    // 官网脚本使用相对路径，实际请求的是当前登录 origin。账号库中的 CN
-    // OAuth token 默认签发给 www.codebuddy.cn；若把它固定发往
-    // www.workbuddy.cn，令牌域和 X-Domain 会不一致并被网关拒绝。
-    // 这里只在已知官方 origin 间选择，不允许账号数据拼出任意主机。
-    match account
-        .get("domain")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .map(str::to_ascii_lowercase)
-        .as_deref()
-    {
-        Some("workbuddy.cn") | Some("www.workbuddy.cn") => WORKBUDDY_WEB_ENDPOINT,
-        _ => WORKBUDDY_API_ENDPOINT,
-    }
+    WORKBUDDY_WEB_ENDPOINT
 }
 
 /// 依次尝试路径候选，**只有 404 才回落**到下一个候选。
@@ -1274,7 +1268,7 @@ mod tests {
 
         assert_eq!(
             format!("{}{}", api_base_for(&codebuddy), RESOURCE_SUMMARY_PATH),
-            "https://www.codebuddy.cn/billing/meter/get-user-resource-summary"
+            "https://www.workbuddy.cn/billing/meter/get-user-resource-summary"
         );
         assert_eq!(
             format!("{}{}", api_base_for(&workbuddy), RESOURCE_SUMMARY_PATH),
@@ -1282,7 +1276,7 @@ mod tests {
         );
         assert_eq!(
             format!("{}{}", api_base_for(&unknown), RESOURCE_SUMMARY_PATH),
-            "https://www.codebuddy.cn/billing/meter/get-user-resource-summary"
+            "https://www.workbuddy.cn/billing/meter/get-user-resource-summary"
         );
         // 国际版固定国际版域，绝不落到国内域。
         assert_eq!(api_base_for(&ai), WbVariant::Ai.api_endpoint());
@@ -1308,17 +1302,19 @@ mod tests {
             Some("Bearer redacted")
         );
         assert_eq!(headers.get("X-User-Id").map(String::as_str), Some("u1"));
+        // X-Domain 仍用账号自身 domain（服务端签发值，不随 API host 变）。
         assert_eq!(
             headers.get("X-Domain").map(String::as_str),
             Some("www.codebuddy.cn")
         );
+        // Origin/Referer 跟本次请求的 API base（2026-12-26 起 CN 统一 workbuddy.cn）。
         assert_eq!(
             headers.get("Origin").map(String::as_str),
-            Some("https://www.codebuddy.cn")
+            Some("https://www.workbuddy.cn")
         );
         assert_eq!(
             headers.get("Referer").map(String::as_str),
-            Some("https://www.codebuddy.cn/profile/plans-usage")
+            Some("https://www.workbuddy.cn/profile/plans-usage")
         );
 
         // 国际版账号：Origin/Referer 跟随国际版域，X-Domain 仍用账号自身 domain。
@@ -1353,11 +1349,11 @@ mod tests {
         let unknown_headers = resource_auth_headers(&unknown, api_base_for(&unknown));
         assert_eq!(
             unknown_headers.get("Origin").map(String::as_str),
-            Some("https://www.codebuddy.cn")
+            Some("https://www.workbuddy.cn")
         );
         assert_eq!(
             unknown_headers.get("Referer").map(String::as_str),
-            Some("https://www.codebuddy.cn/profile/plans-usage")
+            Some("https://www.workbuddy.cn/profile/plans-usage")
         );
 
         // 官方用量 URL 固定 workbuddy.cn，Origin 必须跟请求 host，X-Domain 仍用账号域。
